@@ -1,0 +1,61 @@
+{
+  "version": "2.0.0",
+  "updated_at_utc": "2026-11-27T15:30:00Z",
+  "indicators": [
+    {
+      "sha256": "31d6cfe0d16ae931b73c59d7e0c089c000000000000000000000000000000000",
+      "md5": "31d6cfe0d16ae931b73c59d7e0c089c0",
+      "threat_name": "Trojan.AgentTesla.Drop",
+      "severity": "Critical",
+      "confidence": 0.99,
+      "category": "trojan",
+      "source": "ThreatIntel-Corpus-v2",
+      "updated_at": "2026-11-27T15:30:00Z",
+      "notes": "AgentTesla keylogger / infostealer stage-1 dropper"
+    },
+    {
+      "sha256": "24d004a104d4d54034dbcffc2a4b19a11f39008a575aa614ea04703480b1022c",
+      "md5": "db349b97c37d22f5ea1d1841e3c895b2",
+      "threat_name": "Ransomware.WannaCry.Loader",
+      "severity": "Critical",
+      "confidence": 1.0,
+      "category": "ransomware",
+      "source": "ThreatIntel-Corpus-v2",
+      "updated_at": "2026-11-27T15:30:00Z",
+      "notes": "WannaCry ransomware encryption engine binary"
+    },
+    {
+      "sha256": "85b9b7e72f20851ee4f7fdbdf5ada23471f80000000000000000000000000000",
+      "md5": "b7e72f20851ee4f7fdbdf5ada23471f8",
+      "threat_name": "Trojan.Emotet.DocDrop",
+      "severity": "High",
+      "confidence": 0.95,
+      "category": "trojan",
+      "source": "ThreatIntel-Corpus-v2",
+      "updated_at": "2026-11-27T15:30:00Z",
+      "notes": "Emotet modular banking trojan loader"
+    },
+    {
+      "sha256": "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3ef9745a58572183c270d7eb5",
+      "md5": "d41d8cd98f00b204e9800998ecf8427e",
+      "threat_name": "HackTool.Win32.Mimikatz",
+      "severity": "Critical",
+      "confidence": 0.98,
+      "category": "credential_theft",
+      "source": "ThreatIntel-Corpus-v2",
+      "updated_at": "2026-11-27T15:30:00Z",
+      "notes": "Mimikatz LSASS memory dumper binary"
+    },
+    {
+      "sha256": "c322df6ce06623a00fc64a9fac0ca0425cc992f59b027d6f99e4358bb75b3f9b",
+      "md5": "3f4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d",
+      "threat_name": "Trojan.Android.Spyware.Drop",
+      "severity": "High",
+      "confidence": 0.92,
+      "category": "spyware",
+      "source": "ThreatIntel-Corpus-v2",
+      "updated_at": "2026-11-27T15:30:00Z",
+      "notes": "Commercial surveillance Android APK dropper package"
+    }
+  ]
+}

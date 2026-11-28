@@ -1,0 +1,22 @@
+{
+  "category_counts": {
+    "android_malware": 2,
+    "credentials": 1,
+    "droppers": 1,
+    "pe_files": 2,
+    "persistence": 1,
+    "ransomware": 2,
+    "scripts": 3,
+    "spyware": 2,
+    "tooling": 1,
+    "trojans": 2
+  },
+  "manifest_signature": "ab7e7bab138fb38f81da216876db2c463da6e219320eecf99826c5b4e54e11cd",
+  "provenance": "curated_builtin_refresh",
+  "rule_count": 17,
+  "rules_file": "signatures_active.yara",
+  "rules_sha256": "9d71ce92ea2bf82f0bb61693e5d35a0295bed3d6a403989055a403bc2ca1e5e6",
+  "rules_size_bytes": 13012,
+  "updated_at": "2026-11-28T05:56:19.015626Z",
+  "version": "2.1.0"
+}
