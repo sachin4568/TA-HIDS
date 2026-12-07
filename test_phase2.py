@@ -297,6 +297,20 @@ class TestWindowsSecurityHardening(unittest.TestCase):
         if sys.platform == "win32" and HAS_WIN32_SECURITY:
             self.assertEqual(ledger.protection_status, "WINDOWS_ENFORCED_PROTECTED")
 
+    def test_multiple_ledger_instances_serialize_appends(self):
+        """Independent in-process writers sharing a ledger preserve one hash chain."""
+        options = {
+            "ledger_path": self.ledger_path,
+            "checkpoint_path": self.checkpoint_path,
+            "key_path": self.key_path,
+            "security_mode": "portable_dev",
+        }
+        first = AuditLedger(**options)
+        second = AuditLedger(**options)
+        self.assertEqual(first.append_record("test", {"writer": "first"})["sequence"], 0)
+        self.assertEqual(second.append_record("test", {"writer": "second"})["sequence"], 1)
+        self.assertTrue(first.verify_integrity()[0])
+
     def test_tampered_seal_signature_fails_closed(self):
         """Tampering with components or signature in internal_seal.json triggers fail-closed error."""
         seal_path = os.path.join(self.temp_dir, "internal_seal.json")

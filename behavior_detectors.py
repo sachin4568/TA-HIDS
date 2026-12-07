@@ -236,8 +236,26 @@ class RansomwareBurstDetector:
         self.last_alert_time: float = 0.0
         self.cooldown_seconds: float = 15.0
 
+    MUTATING_ACTIONS = {
+        "created",
+        "modified",
+        "deleted",
+        "moved",
+        "renamed",
+        "write",
+        "written",
+        "on_created",
+        "on_modified",
+        "on_deleted",
+        "on_moved",
+    }
+
     def record_activity(self, event: FileActivityEvent) -> Optional[Finding]:
-        """Record a file event and evaluate whether a ransomware burst has occurred."""
+        """Record a mutating file event and evaluate whether a ransomware burst has occurred."""
+        act = str(getattr(event, "action", "") or "").strip().lower()
+        if act not in self.MUTATING_ACTIONS:
+            return None
+
         now = time.time()
         self.activity_window.append((now, event))
 
@@ -292,6 +310,8 @@ class RansomwareBurstDetector:
                 message=msg,
                 severity=severity,
                 confidence=confidence,
+                detection_methods=["heuristic"],
+                detection_source="heuristic",
                 rule_or_detector_version=f"{self.detector_version}:mass_file_burst",
                 response_status="alert_only",
                 evidence=evidence,

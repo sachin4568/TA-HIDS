@@ -2,6 +2,7 @@ import os
 import hashlib
 import json
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -138,6 +139,7 @@ class FileIntegrityManager:
         max_file_size_bytes: int = 50 * 1024 * 1024,
         internal_monitor: Optional[Any] = None,
     ):
+        self._lock = threading.RLock()
         self.baseline_path = os.path.abspath(baseline_path)
         self.max_file_size_bytes = max_file_size_bytes
         self.internal_monitor = internal_monitor
@@ -146,47 +148,57 @@ class FileIntegrityManager:
 
     def load_baseline(self) -> bool:
         """Load baseline from disk."""
-        if not os.path.exists(self.baseline_path):
-            logger.info("File integrity baseline not found at %s (starting fresh)", self.baseline_path)
-            self.baseline = {}
-            return False
-        try:
-            with open(self.baseline_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                self.baseline = data.get("files", {})
-            logger.info("Loaded file integrity baseline with %d records", len(self.baseline))
-            return True
-        except Exception as exc:
-            logger.warning("Failed to load file integrity baseline from %s: %s", self.baseline_path, exc)
-            self.baseline = {}
-            return False
+        with self._lock:
+            if not os.path.exists(self.baseline_path):
+                logger.info("File integrity baseline not found at %s (starting fresh)", self.baseline_path)
+                self.baseline = {}
+                return False
+            try:
+                with open(self.baseline_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    self.baseline = data.get("files", {})
+                logger.info("Loaded file integrity baseline with %d records", len(self.baseline))
+                return True
+            except Exception as exc:
+                logger.warning("Failed to load file integrity baseline from %s: %s", self.baseline_path, exc)
+                self.baseline = {}
+                return False
 
     def save_baseline(self) -> bool:
         """Save baseline atomically to disk and notify internal integrity monitor."""
-        try:
-            dir_name = os.path.dirname(os.path.abspath(self.baseline_path))
-            os.makedirs(dir_name, exist_ok=True)
-            tmp_path = f"{self.baseline_path}.tmp"
-            payload = {
-                "version": "1.0",
-                "saved_at": get_utc_iso_timestamp(),
-                "file_count": len(self.baseline),
-                "files": self.baseline,
-            }
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, sort_keys=True)
-            os.replace(tmp_path, self.baseline_path)
+        with self._lock:
+            try:
+                dir_name = os.path.dirname(os.path.abspath(self.baseline_path))
+                os.makedirs(dir_name, exist_ok=True)
+                tmp_path = f"{self.baseline_path}.tmp"
+                payload = {
+                    "version": "1.0",
+                    "saved_at": get_utc_iso_timestamp(),
+                    "file_count": len(self.baseline),
+                    "files": dict(self.baseline),
+                }
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2, sort_keys=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.baseline_path)
 
-            # Update internal seal for this file so authorized saves don't trigger alerts
-            if self.internal_monitor:
-                self.internal_monitor.update_component_seal(self.baseline_path)
+                # Update internal seal for this file so authorized saves don't trigger alerts
+                if self.internal_monitor:
+                    self.internal_monitor.update_component_seal(self.baseline_path)
 
-            return True
-        except Exception as exc:
-            logger.error("Failed to save file integrity baseline: %s", exc)
-            return False
+                return True
+            except Exception as exc:
+                logger.error("Failed to save file integrity baseline: %s", exc)
+                return False
 
-    def check_file_and_update(self, file_path: str, record_new: bool = True) -> Tuple[Optional[Finding], Dict[str, Any]]:
+    def check_file_and_update(
+        self,
+        file_path: str,
+        record_new: bool = True,
+        flag_unexpected: bool = False,
+        auto_update_baseline: bool = True,
+    ) -> Tuple[Optional[Finding], Dict[str, Any]]:
         """
         Inspect file, compare against baseline, and optionally update baseline.
         Returns: (Optional[Finding], current_identity)
@@ -194,126 +206,156 @@ class FileIntegrityManager:
         identity = compute_file_identity(file_path, max_size_bytes=self.max_file_size_bytes)
         norm_path = identity["path"]
 
-        if norm_path not in self.baseline:
-            if record_new:
-                self.baseline[norm_path] = {
-                    "sha256": identity["sha256"],
-                    "size_bytes": identity["size_bytes"],
-                    "mtime_utc": identity["mtime_utc"],
-                    "ctime_utc": identity["ctime_utc"],
-                    "first_seen": get_utc_iso_timestamp(),
-                    "last_checked": get_utc_iso_timestamp(),
-                }
+        with self._lock:
+            if norm_path not in self.baseline:
+                if record_new:
+                    self.baseline[norm_path] = {
+                        "sha256": identity["sha256"],
+                        "size_bytes": identity["size_bytes"],
+                        "mtime_utc": identity["mtime_utc"],
+                        "ctime_utc": identity["ctime_utc"],
+                        "first_seen": get_utc_iso_timestamp(),
+                        "last_checked": get_utc_iso_timestamp(),
+                    }
+                    return None, identity
+                if flag_unexpected:
+                    finding = Finding(
+                        source="integrity",
+                        message=f"UNEXPECTED FILE DETECTED: {norm_path} (not in integrity baseline)",
+                        severity="Medium",
+                        confidence=0.90,
+                        rule_or_detector_version="integrity:unexpected_file@1.0.0",
+                        response_status="alert_only",
+                        sha256=identity.get("sha256"),
+                        evidence={
+                            "path": norm_path,
+                            "observed_sha256": identity.get("sha256"),
+                            "observed_size_bytes": identity.get("size_bytes"),
+                            "observed_mtime": identity.get("mtime_utc"),
+                        },
+                        data_availability=identity["data_availability"],
+                        process_path=norm_path,
+                        alert_type="Integrity",
+                    )
+                    return finding, identity
+                return None, identity
+
+            baseline_entry = self.baseline[norm_path]
+
+            # Check content change (hash or size)
+            base_hash = baseline_entry.get("sha256")
+            curr_hash = identity.get("sha256")
+            base_size = baseline_entry.get("size_bytes")
+            curr_size = identity.get("size_bytes")
+
+            if curr_hash and base_hash and curr_hash != base_hash:
+                finding = Finding(
+                    source="integrity",
+                    message=f"FILE CONTENT MODIFIED: {norm_path} (SHA-256 changed)",
+                    severity="High",
+                    confidence=1.0,
+                    rule_or_detector_version="integrity:file_content_hash_mismatch@1.0.0",
+                    response_status="alert_only",
+                    sha256=curr_hash,
+                    evidence={
+                        "path": norm_path,
+                        "expected_sha256": base_hash,
+                        "observed_sha256": curr_hash,
+                        "expected_size_bytes": base_size,
+                        "observed_size_bytes": curr_size,
+                        "previous_mtime": baseline_entry.get("mtime_utc"),
+                        "observed_mtime": identity.get("mtime_utc"),
+                    },
+                    data_availability=identity["data_availability"],
+                    process_path=norm_path,
+                    alert_type="Integrity",
+                )
+                if auto_update_baseline:
+                    baseline_entry["sha256"] = curr_hash
+                    baseline_entry["size_bytes"] = curr_size
+                    baseline_entry["mtime_utc"] = identity["mtime_utc"]
+                    baseline_entry["last_checked"] = get_utc_iso_timestamp()
+                return finding, identity
+
+            # Check size change if hash is unavailable
+            if curr_size is not None and base_size is not None and curr_size != base_size:
+                finding = Finding(
+                    source="integrity",
+                    message=f"FILE SIZE CHANGED: {norm_path} ({base_size} -> {curr_size} bytes)",
+                    severity="Medium",
+                    confidence=0.85,
+                    rule_or_detector_version="integrity:file_size_mismatch@1.0.0",
+                    response_status="alert_only",
+                    sha256=curr_hash,
+                    evidence={
+                        "path": norm_path,
+                        "expected_size_bytes": base_size,
+                        "observed_size_bytes": curr_size,
+                        "observed_sha256": curr_hash,
+                    },
+                    data_availability=identity["data_availability"],
+                    process_path=norm_path,
+                    alert_type="Integrity",
+                )
+                if auto_update_baseline:
+                    baseline_entry["size_bytes"] = curr_size
+                    baseline_entry["mtime_utc"] = identity["mtime_utc"]
+                    baseline_entry["last_checked"] = get_utc_iso_timestamp()
+                return finding, identity
+
+            # Check metadata change (timestamp change without content change)
+            base_mtime = baseline_entry.get("mtime_utc")
+            curr_mtime = identity.get("mtime_utc")
+            if curr_mtime and base_mtime and curr_mtime != base_mtime:
+                finding = Finding(
+                    source="integrity",
+                    message=f"FILE METADATA MODIFIED: {norm_path} (mtime touched without hash change)",
+                    severity="Low",
+                    confidence=0.7,
+                    rule_or_detector_version="integrity:file_metadata_touched@1.0.0",
+                    response_status="alert_only",
+                    sha256=curr_hash,
+                    evidence={
+                        "path": norm_path,
+                        "expected_mtime": base_mtime,
+                        "observed_mtime": curr_mtime,
+                        "sha256": curr_hash,
+                    },
+                    data_availability=identity["data_availability"],
+                    process_path=norm_path,
+                    alert_type="Integrity",
+                )
+                if auto_update_baseline:
+                    baseline_entry["mtime_utc"] = curr_mtime
+                    baseline_entry["last_checked"] = get_utc_iso_timestamp()
+                return finding, identity
+
+            baseline_entry["last_checked"] = get_utc_iso_timestamp()
             return None, identity
-
-        baseline_entry = self.baseline[norm_path]
-
-        # Check content change (hash or size)
-        base_hash = baseline_entry.get("sha256")
-        curr_hash = identity.get("sha256")
-        base_size = baseline_entry.get("size_bytes")
-        curr_size = identity.get("size_bytes")
-
-        if curr_hash and base_hash and curr_hash != base_hash:
-            finding = Finding(
-                source="integrity",
-                message=f"FILE CONTENT MODIFIED: {norm_path} (SHA-256 changed)",
-                severity="High",
-                confidence=1.0,
-                rule_or_detector_version="integrity:file_content_hash_mismatch@1.0.0",
-                response_status="alert_only",
-                evidence={
-                    "path": norm_path,
-                    "expected_sha256": base_hash,
-                    "observed_sha256": curr_hash,
-                    "expected_size_bytes": base_size,
-                    "observed_size_bytes": curr_size,
-                    "previous_mtime": baseline_entry.get("mtime_utc"),
-                    "observed_mtime": identity.get("mtime_utc"),
-                },
-                data_availability=identity["data_availability"],
-                process_path=norm_path,
-                alert_type="Integrity",
-            )
-            baseline_entry["sha256"] = curr_hash
-            baseline_entry["size_bytes"] = curr_size
-            baseline_entry["mtime_utc"] = identity["mtime_utc"]
-            baseline_entry["last_checked"] = get_utc_iso_timestamp()
-            return finding, identity
-
-        # Check size change if hash is unavailable
-        if curr_size is not None and base_size is not None and curr_size != base_size:
-            finding = Finding(
-                source="integrity",
-                message=f"FILE SIZE CHANGED: {norm_path} ({base_size} -> {curr_size} bytes)",
-                severity="Medium",
-                confidence=0.85,
-                rule_or_detector_version="integrity:file_size_mismatch@1.0.0",
-                response_status="alert_only",
-                evidence={
-                    "path": norm_path,
-                    "expected_size_bytes": base_size,
-                    "observed_size_bytes": curr_size,
-                    "observed_sha256": curr_hash,
-                },
-                data_availability=identity["data_availability"],
-                process_path=norm_path,
-                alert_type="Integrity",
-            )
-            baseline_entry["size_bytes"] = curr_size
-            baseline_entry["mtime_utc"] = identity["mtime_utc"]
-            baseline_entry["last_checked"] = get_utc_iso_timestamp()
-            return finding, identity
-
-        # Check metadata change (timestamp change without content change)
-        base_mtime = baseline_entry.get("mtime_utc")
-        curr_mtime = identity.get("mtime_utc")
-        if curr_mtime and base_mtime and curr_mtime != base_mtime:
-            finding = Finding(
-                source="integrity",
-                message=f"FILE METADATA MODIFIED: {norm_path} (mtime touched without hash change)",
-                severity="Low",
-                confidence=0.7,
-                rule_or_detector_version="integrity:file_metadata_touched@1.0.0",
-                response_status="alert_only",
-                evidence={
-                    "path": norm_path,
-                    "expected_mtime": base_mtime,
-                    "observed_mtime": curr_mtime,
-                    "sha256": curr_hash,
-                },
-                data_availability=identity["data_availability"],
-                process_path=norm_path,
-                alert_type="Integrity",
-            )
-            baseline_entry["mtime_utc"] = curr_mtime
-            baseline_entry["last_checked"] = get_utc_iso_timestamp()
-            return finding, identity
-
-        baseline_entry["last_checked"] = get_utc_iso_timestamp()
-        return None, identity
 
     def check_missing_files(self, current_paths: Set[str]) -> List[Finding]:
         """Detect baseline files that were deleted/removed."""
         findings = []
-        for baseline_path, info in list(self.baseline.items()):
-            if baseline_path not in current_paths and not os.path.exists(baseline_path):
-                finding = Finding(
-                    source="integrity",
-                    message=f"FILE DELETED: {baseline_path} (present in baseline but missing from disk)",
-                    severity="High",
-                    confidence=0.95,
-                    rule_or_detector_version="integrity:baseline_file_deleted@1.0.0",
-                    response_status="alert_only",
-                    evidence={
-                        "path": baseline_path,
-                        "last_known_sha256": info.get("sha256"),
-                        "last_known_size_bytes": info.get("size_bytes"),
-                        "first_seen": info.get("first_seen"),
-                    },
-                    data_availability={"file_access": "UNAVAILABLE:DELETED"},
-                    process_path=baseline_path,
-                    alert_type="Integrity",
-                )
-                findings.append(finding)
+        with self._lock:
+            for baseline_path, info in list(self.baseline.items()):
+                if baseline_path not in current_paths and not os.path.exists(baseline_path):
+                    finding = Finding(
+                        source="integrity",
+                        message=f"FILE DELETED: {baseline_path} (present in baseline but missing from disk)",
+                        severity="High",
+                        confidence=0.95,
+                        rule_or_detector_version="integrity:baseline_file_deleted@1.0.0",
+                        response_status="alert_only",
+                        evidence={
+                            "path": baseline_path,
+                            "expected_sha256": info.get("sha256"),
+                            "last_known_sha256": info.get("sha256"),
+                            "last_known_size_bytes": info.get("size_bytes"),
+                            "first_seen": info.get("first_seen"),
+                        },
+                        data_availability={"file_access": "UNAVAILABLE:DELETED"},
+                        process_path=baseline_path,
+                        alert_type="Integrity",
+                    )
+                    findings.append(finding)
         return findings

@@ -65,17 +65,20 @@ class TestUIPhase1(unittest.TestCase):
         self.assertIn('id="view-logs"', html)
         self.assertIn('id="view-permissions"', html)
 
-        # Verify page title and subtitle elements in reusable topbar
+        # Verify page title, subtitle, and concise readiness indicator in topbar
         self.assertIn('id="page-title"', html)
         self.assertIn('id="page-subtitle"', html)
-        self.assertIn('id="topbar-monitoring-status"', html)
+        self.assertIn('id="topbar-readiness-btn"', html)
+        # Ensure monitoring state is not duplicated across topbar and summary cards
+        self.assertNotIn('id="topbar-monitoring-status"', html)
 
     def test_preserved_existing_dashboard_ids(self):
-        """Home view preserves all DOM IDs relied on by the dashboard and alert system."""
+        """Home view preserves unified monitoring header and alert dashboard DOM IDs."""
         res = self.client.get('/')
         html = res.data.decode('utf-8')
 
         required_ids = [
+            'home-monitoring-header',
             'monitoring-status',
             'watch-paths',
             'start-btn',
@@ -83,12 +86,14 @@ class TestUIPhase1(unittest.TestCase):
             'clear-btn',
             'export-json-btn',
             'export-csv-btn',
-            'component-list',
-            'risk-chart',
-            'risk-legend',
             'timeline-chart',
             'alert-count',
             'activity-table-body',
+            'home-filter-bar',
+            'home-time-filter',
+            'home-severity-filter',
+            'home-source-filter',
+            'home-sort-select',
             'details-backdrop',
             'details-sidebar',
             'detail-title',
@@ -97,21 +102,28 @@ class TestUIPhase1(unittest.TestCase):
         ]
         for dom_id in required_ids:
             self.assertIn(f'id="{dom_id}"', html, f"Missing required DOM ID: {dom_id}")
+        self.assertNotIn('component-list', html)
+        self.assertNotIn('risk-chart', html)
+        self.assertNotIn('risk-legend', html)
 
     def test_summary_cards_present(self):
-        """Home view contains real-data summary cards."""
+        """Home view contains durable database KPI counters in the unified header."""
         res = self.client.get('/')
         html = res.data.decode('utf-8')
 
         summary_card_ids = [
-            'card-monitoring-state',
-            'card-watch-paths',
             'card-total-alerts',
             'card-high-critical',
-            'card-sensor-health',
+            'card-unacknowledged',
         ]
         for card_id in summary_card_ids:
-            self.assertIn(f'id="{card_id}"', html, f"Missing summary card ID: {card_id}")
+            self.assertIn(f'id="{card_id}"', html, f"Missing summary metric ID: {card_id}")
+        self.assertNotIn('card-monitoring-state', html)
+        self.assertNotIn('card-watch-paths', html)
+        self.assertNotIn('card-sensor-health', html)
+        self.assertNotIn('sensor-diagnostics-panel', html)
+        self.assertNotIn('severity-chart', html)
+        self.assertNotIn('category-bars-container', html)
 
     def test_honest_placeholders_contain_no_fake_data(self):
         """Permission Manager states honest placeholder text or Phase 4 controlled policy."""
@@ -128,9 +140,10 @@ class TestUIPhase1(unittest.TestCase):
         else:
             # Phase 4 live implementation active
             self.assertIn('Permission Manager &amp; Response Policy', html)
-            self.assertIn('Automated Process Termination', html)
-            self.assertIn('Disabled (Safe Default)', html)
-            self.assertIn('Controlled Containment Principle', html)
+            self.assertIn('Permission Manager &amp; Response Policy', html)
+            self.assertIn('id="perm-kill-policy-toggle"', html)
+            self.assertIn('id="perm-quarantine-policy-toggle"', html)
+            self.assertIn('role="switch"', html)
 
     def test_api_status_contract(self):
         """GET /api/status returns 200 and matches expected contract."""

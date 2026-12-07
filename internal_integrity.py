@@ -163,9 +163,15 @@ class InternalIntegrityMonitor:
             stored_signature = data.get("seal_signature")
 
             # Verify signature if key is configured
-            if self.signing_key and stored_signature:
+            if self.signing_key:
+                if not stored_signature:
+                    self.seal_tampered = True
+                    self.seal_tamper_reason = "INTERNAL SEAL SIGNATURE MISSING: seal_signature was omitted or stripped!"
+                    self.is_sealed = False
+                    logger.critical(self.seal_tamper_reason)
+                    return False
                 expected_signature = self._compute_seal_signature(components)
-                if not hmac.compare_digest(stored_signature, expected_signature):
+                if not expected_signature or not hmac.compare_digest(stored_signature, expected_signature):
                     self.seal_tampered = True
                     self.seal_tamper_reason = "INTERNAL SEAL SIGNATURE INVALID: internal_seal.json has been tampered with!"
                     self.is_sealed = False
@@ -187,7 +193,11 @@ class InternalIntegrityMonitor:
     def update_component_seal(self, path: str) -> bool:
         """
         Authorized update of a single component's seal (e.g. when HIDS legitimately saves its baseline).
+        Refuses if the existing seal has failed verification.
         """
+        if self.seal_tampered:
+            logger.critical("Refusing to update component seal while internal seal is compromised")
+            return False
         norm, _ = normalize_path(path)
         target = norm or os.path.abspath(path)
         if target not in self.critical_files:

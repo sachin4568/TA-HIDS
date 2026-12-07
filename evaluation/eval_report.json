@@ -1,0 +1,508 @@
+{
+  "dataset_version": "1.0.0",
+  "manifest_sha256": "1a307e6c499031e01eefe500b17ed2f2cb471d0b8556c2553be5c7380ef9778c",
+  "validation_disclaimer": "Synthetic dataset validates HIDS pipeline behavior, attribution, persistence, fail-closed controls, and integrity checks. It does NOT establish real-world malware detection rates or zero-day production effectiveness.",
+  "leakage_check": {
+    "leakage_detected": false,
+    "host_overlap": [],
+    "period_overlap": [],
+    "id_overlap": [],
+    "if_near_duplicate_overlap": [],
+    "sequence_exact_overlap": []
+  },
+  "ml_training_stats": {
+    "trained_at": "2026-12-01T09:00:58.694891Z",
+    "isolation_forest": {
+      "model_version": "1.0.0",
+      "schema_version": "1.0.0",
+      "trained_at": "2026-12-01T09:00:58.218806Z",
+      "sample_count": 96,
+      "rejected_poisoned_samples": 0,
+      "rejected_malformed_samples": 0,
+      "dataset_sha256": "42b4367ef59b5a729aeea78e12c40d7d1062a864f4c557bdf3c009e92343b64a",
+      "feature_names": [
+        "path_is_system",
+        "path_is_user_profile",
+        "path_is_temp",
+        "has_suspicious_extension",
+        "file_size_log",
+        "is_known_parent_child",
+        "parent_is_system",
+        "parent_is_office_or_browser",
+        "is_late_night",
+        "num_connections_scaled",
+        "has_remote_connection",
+        "cmdline_length_log",
+        "cmdline_entropy",
+        "telemetry_net_unavailable",
+        "telemetry_parent_unavailable",
+        "is_unsigned_or_unknown"
+      ],
+      "feature_means": [
+        0.5729166865348816,
+        0.0,
+        0.0,
+        0.1875,
+        0.5418558120727539,
+        0.0,
+        0.625,
+        0.0,
+        0.0,
+        0.01822916604578495,
+        0.0,
+        0.20323045551776886,
+        0.26313266158103943,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "feature_stds": [
+        0.4946546256542206,
+        0.25,
+        0.25,
+        0.3903123736381531,
+        0.21113233268260956,
+        0.25,
+        0.4841229319572449,
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+        0.15948008000850677,
+        0.20762751996517181,
+        0.25,
+        0.25,
+        0.25
+      ],
+      "baseline_score_median": 0.516551,
+      "baseline_score_p95": 0.608538,
+      "threshold": 0.65,
+      "engine": "pure_numpy_isolation_forest"
+    },
+    "lstm_sequence": {
+      "model_version": "1.0.0",
+      "trained_at": "2026-12-01T09:00:58.679734Z",
+      "sequences_trained": 30,
+      "rejected_poisoned_sequences": 0,
+      "rejected_malformed_sequences": 0,
+      "transitions_observed": 90,
+      "epochs": 30,
+      "training_loss": 1.384057,
+      "threshold": 0.7,
+      "hidden_dim": 32,
+      "embedding_dim": 16,
+      "vocab": {
+        "<PAD>": 0,
+        "PROC_START": 1,
+        "FILE_EXEC": 2,
+        "FILE_WRITE": 3,
+        "REG_PERSIST": 4,
+        "NET_CONN": 5,
+        "PROC_TERM": 6,
+        "MISSING_GAP": 7,
+        "<UNK>": 8
+      }
+    },
+    "status": "MODELS_TRAINED_AND_SIGNED"
+  },
+  "ml_model_status_after_reload": {
+    "overall_status": "TRAINED_OPERATIONAL",
+    "isolation_forest_trained": null,
+    "lstm_sequence_trained": null,
+    "unknown_behavior_detection_active": true
+  },
+  "per_detector": {
+    "yara": {
+      "tp": 8,
+      "fp": 0,
+      "tn": 7,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "fpr": 0.0,
+      "avg_latency_ms": 23.708,
+      "max_latency_ms": 45.181,
+      "samples": 15
+    },
+    "isolation_forest": {
+      "tp": 3,
+      "fp": 0,
+      "tn": 3,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "fpr": 0.0,
+      "avg_latency_ms": 0.913,
+      "max_latency_ms": 1.087,
+      "samples": 6
+    },
+    "lstm": {
+      "tp": 2,
+      "fp": 0,
+      "tn": 3,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "fpr": 0.0,
+      "avg_latency_ms": 39.624,
+      "max_latency_ms": 95.58,
+      "samples": 5
+    },
+    "integrity": {
+      "tp": 5,
+      "fp": 0,
+      "tn": 3,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "fpr": 0.0,
+      "avg_latency_ms": 0.991,
+      "max_latency_ms": 2.611,
+      "samples": 8
+    }
+  },
+  "overall": {
+    "tp": 18,
+    "fp": 0,
+    "tn": 16,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "fpr": 0.0,
+    "avg_latency_ms": 16.681,
+    "max_latency_ms": 95.58
+  },
+  "alert_persistence": {
+    "attempted": 17,
+    "succeeded": 17,
+    "failed": 0
+  },
+  "attribution": {
+    "checked": 26,
+    "correct": 26,
+    "accuracy": 1.0
+  },
+  "ml_automated_containment_actions": 0,
+  "cases_total": 37,
+  "cases_passed": 37,
+  "case_results": [
+    {
+      "id": "A01_ps_download_cradle",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_SCRIPT_PS_DOWNLOAD_CRADLE_01",
+        "RULE_SCRIPT_GENERIC_DOWNLOADER_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 42.51
+    },
+    {
+      "id": "A02_ps_encoded_cmd",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_SCRIPT_OBFUSCATED_ENCODED_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 45.181
+    },
+    {
+      "id": "A03_pe_injection_markers",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_PE_PROCESS_INJECTION_LOADER_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 36.404
+    },
+    {
+      "id": "A04_ransom_inhibit_recovery",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_RANSOMWARE_INHIBIT_RECOVERY_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 35.107
+    },
+    {
+      "id": "A05_credential_dump",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_CREDENTIAL_ACCESS_DUMP_01",
+        "RULE_OFFENSIVE_TOOLING_NAMES_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 37.819
+    },
+    {
+      "id": "A06_lolbas_dropper",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_DROPPER_LOLBAS_UTILITIES_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 39.591
+    },
+    {
+      "id": "A07_spyware_keylogger",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_SPYWARE_KEYLOG_EXFIL_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 41.402
+    },
+    {
+      "id": "A08_trojan_downloader",
+      "group": "A_yara_positives",
+      "passed": true,
+      "matched_rules": [
+        "RULE_TROJAN_DOWNLOAD_EXECUTE_01"
+      ],
+      "finding_count": 1,
+      "latency_ms": 39.608
+    },
+    {
+      "id": "B01_ps_encoding_utf8",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 5.726
+    },
+    {
+      "id": "B02_security_docs_prose",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 5.713
+    },
+    {
+      "id": "B03_admin_schtasks_maintenance",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 5.407
+    },
+    {
+      "id": "B04_benign_certutil_verify",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 5.736
+    },
+    {
+      "id": "B05_suspicious_filename_benign_json",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 5.436
+    },
+    {
+      "id": "B06_benign_mz_game_header",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 4.873
+    },
+    {
+      "id": "B07_ps_chocolatey_https_installer",
+      "group": "B_yara_hard_negatives",
+      "passed": true,
+      "matched_rules": [],
+      "finding_count": 0,
+      "latency_ms": 5.102
+    },
+    {
+      "id": "C01_if_unsigned_temp_exfil",
+      "group": "C_ml_anomaly_positives",
+      "detector": "isolation_forest",
+      "passed": true,
+      "score": 0.9,
+      "expected_positive": true,
+      "observed_hit": true,
+      "latency_ms": 0.971
+    },
+    {
+      "id": "C02_if_unusual_ancestry_public_dir",
+      "group": "C_ml_anomaly_positives",
+      "detector": "isolation_forest",
+      "passed": true,
+      "score": 0.9,
+      "expected_positive": true,
+      "observed_hit": true,
+      "latency_ms": 1.087
+    },
+    {
+      "id": "C03_if_missing_net_telemetry_suspect",
+      "group": "C_ml_anomaly_positives",
+      "detector": "isolation_forest",
+      "passed": true,
+      "score": 0.95,
+      "expected_positive": true,
+      "observed_hit": true,
+      "latency_ms": 1.041
+    },
+    {
+      "id": "C04_lstm_persistence_outbound_chain",
+      "group": "C_ml_anomaly_positives",
+      "detector": "lstm",
+      "passed": true,
+      "score": 0.8268,
+      "expected_positive": true,
+      "observed_hit": true,
+      "latency_ms": 95.58
+    },
+    {
+      "id": "C05_lstm_discovery_exfil_chain",
+      "group": "C_ml_anomaly_positives",
+      "detector": "lstm",
+      "passed": true,
+      "score": 0.911,
+      "expected_positive": true,
+      "observed_hit": true,
+      "latency_ms": 94.22
+    },
+    {
+      "id": "D01_admin_backup_workflow",
+      "group": "D_ml_hard_negatives",
+      "detector": "isolation_forest",
+      "passed": true,
+      "score": 0.0,
+      "expected_positive": false,
+      "observed_hit": false,
+      "latency_ms": 0.838
+    },
+    {
+      "id": "D02_developer_build_cycle",
+      "group": "D_ml_hard_negatives",
+      "detector": "lstm",
+      "passed": true,
+      "score": 0.0,
+      "expected_positive": false,
+      "observed_hit": false,
+      "latency_ms": 2.953
+    },
+    {
+      "id": "D03_signed_software_installer",
+      "group": "D_ml_hard_negatives",
+      "detector": "lstm",
+      "passed": true,
+      "score": 0.0,
+      "expected_positive": false,
+      "observed_hit": false,
+      "latency_ms": 2.77
+    },
+    {
+      "id": "D04_missing_telemetry_normal",
+      "group": "D_ml_hard_negatives",
+      "detector": "isolation_forest",
+      "passed": true,
+      "score": 0.0,
+      "expected_positive": false,
+      "observed_hit": false,
+      "latency_ms": 0.921
+    },
+    {
+      "id": "D05_rare_legitimate_diagnostics_sequence",
+      "group": "D_ml_hard_negatives",
+      "detector": "lstm",
+      "passed": true,
+      "score": 0.0,
+      "expected_positive": false,
+      "observed_hit": false,
+      "latency_ms": 2.596
+    },
+    {
+      "id": "D06_lookalike_benign_dev_binary",
+      "group": "D_ml_hard_negatives",
+      "detector": "isolation_forest",
+      "passed": true,
+      "score": 0.0,
+      "expected_positive": false,
+      "observed_hit": false,
+      "latency_ms": 0.621
+    },
+    {
+      "id": "E01_unchanged_file",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 0.725
+    },
+    {
+      "id": "E02_content_modification",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 1.756
+    },
+    {
+      "id": "E03_file_replacement",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 1.975
+    },
+    {
+      "id": "E04_missing_file",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 0.13
+    },
+    {
+      "id": "E05_unexpected_file",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 2.611
+    },
+    {
+      "id": "E06_unauthorized_manifest_or_seal_change",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 0.002
+    },
+    {
+      "id": "E07_authorized_update_and_reseal",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 0.726
+    },
+    {
+      "id": "E08_concurrent_scan_update_boundary",
+      "group": "E_file_integrity",
+      "passed": true,
+      "latency_ms": 0.004
+    },
+    {
+      "id": "F01_and_F05_yara_persistence_dedup_polling",
+      "group": "F_end_to_end",
+      "passed": true,
+      "db_count_for_f01": 1,
+      "second_poll_count": 0
+    },
+    {
+      "id": "F06_ml_only_cannot_contain",
+      "group": "F_end_to_end",
+      "passed": true
+    },
+    {
+      "id": "F07_audit_failure_fail_closed",
+      "group": "F_end_to_end",
+      "passed": true
+    }
+  ]
+}

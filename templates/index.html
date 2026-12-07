@@ -77,7 +77,7 @@
 
       <!-- Main Shell Area -->
       <div class="app-main">
-        <!-- Reusable Top Bar Header -->
+        <!-- Concise Top Bar Header -->
         <header class="app-topbar">
           <div class="topbar-left">
             <button id="mobile-menu-btn" class="icon-button mobile-menu-btn" aria-label="Open navigation menu">
@@ -89,202 +89,185 @@
             </button>
             <div class="header-titles">
               <h1 id="page-title">Home</h1>
-              <p id="page-subtitle" class="page-subtitle">Security monitoring, telemetry analytics, and alert triage</p>
+              <p id="page-subtitle" class="page-subtitle">Host activity and recent security alerts</p>
             </div>
           </div>
           <div class="topbar-right">
-            <button id="topbar-readiness-btn" class="topbar-readiness-chip" title="Click to view Operational Readiness &amp; Diagnostics">
-              <span id="topbar-readiness-dot" class="readiness-dot" aria-hidden="true"></span>
-              <span class="chip-label">Readiness:</span>
-              <span id="topbar-readiness-status" class="health-badge badge-warning">Evaluating...</span>
-              <span id="topbar-readiness-text" class="readiness-text">Evaluating...</span>
-            </button>
-            <div class="topbar-status-chip">
-              <span class="chip-label">HIDS Status:</span>
-              <span id="topbar-monitoring-status" class="status-indicator">Checking...</span>
+            <div class="audio-controls-group">
+              <button id="sound-toggle-btn" type="button" class="btn-sound-toggle" aria-pressed="false" title="Toggle audible detection alerts">
+                <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                  <line x1="23" y1="9" x2="17" y2="15"/>
+                  <line x1="17" y1="9" x2="23" y2="15"/>
+                </svg>
+                <span>Sound Muted</span>
+              </button>
+              <button id="test-sound-btn" type="button" class="btn-test-sound" title="Play gentle 3-second test alert chime">
+                <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+                </svg>
+                <span>Test Sound</span>
+              </button>
             </div>
+            <button id="topbar-readiness-btn" class="topbar-readiness-chip" title="View host operational readiness and system health details">
+              <span id="topbar-readiness-dot" class="readiness-dot" aria-hidden="true"></span>
+              <span class="chip-label">System:</span>
+              <span id="topbar-readiness-status" class="readiness-status-label">Evaluating...</span>
+            </button>
           </div>
         </header>
 
         <!-- Main Content Region -->
         <main class="main-content" id="main-content">
-          <!-- View 1: Home (Contains all existing dashboard components + Summary Cards) -->
-          <section id="view-home" class="view-panel" aria-label="Home Dashboard">
-            <!-- Summary Cards Section -->
-            <div class="summary-cards-grid">
-              <div class="summary-card">
-                <div class="card-icon status-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>
-                  </svg>
-                </div>
-                <div class="card-body">
-                  <span class="card-title">Monitoring State</span>
-                  <span id="card-monitoring-state" class="card-value">Checking...</span>
-                  <span id="card-watch-paths" class="card-caption">Paths: -</span>
-                </div>
-              </div>
-              <div class="summary-card">
-                <div class="card-icon alert-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-                    <line x1="12" y1="9" x2="12" y2="13"/>
-                    <line x1="12" y1="17" x2="12.01" y2="17"/>
-                  </svg>
-                </div>
-                <div class="card-body">
-                  <span class="card-title">Current Alerts</span>
-                  <span id="card-total-alerts" class="card-value">0</span>
-                  <span id="card-alerts-caption" class="card-caption">All recorded findings</span>
-                </div>
-              </div>
-              <div class="summary-card critical-card">
-                <div class="card-icon critical-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/>
-                  </svg>
-                </div>
-                <div class="card-body">
-                  <span class="card-title">High &amp; Critical</span>
-                  <span id="card-high-critical" class="card-value">0</span>
-                  <span id="card-high-crit-caption" class="card-caption">Severe threat priority</span>
-                </div>
-              </div>
-              <div class="summary-card health-card">
-                <div class="card-icon health-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-                  </svg>
-                </div>
-                <div class="card-body">
-                  <span class="card-title">Sensor Health</span>
-                  <span id="card-sensor-health" class="card-value">Checking...</span>
-                  <span id="card-health-caption" class="card-caption">Diagnostics &amp; integrity</span>
-                </div>
-              </div>
+          <!-- Audio Autoplay / Permission Warning Banner -->
+          <div id="audio-blocked-alert" class="audio-blocked-banner" role="alert" hidden>
+            <div class="banner-msg-row">
+              <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                <line x1="12" y1="9" x2="12" y2="13"/>
+                <line x1="12" y1="17" x2="12.01" y2="17"/>
+              </svg>
+              <span class="audio-banner-text">Audible alerts are suspended by browser policy. Click "Enable Sound" to allow notifications.</span>
             </div>
+            <button id="enable-audio-btn" type="button" class="btn-secondary btn-sm">Enable Sound</button>
+          </div>
 
-            <!-- Sensor Health & Diagnostics Panel (New Phase 2 Diagnostic Breakdown) -->
-            <section class="panel sensor-diagnostics-panel" aria-label="Sensor Diagnostics">
-              <div class="diagnostics-header">
-                <div>
-                  <h2>Sensor Health &amp; Telemetry Diagnostics</h2>
-                  <p class="muted">Live operational status and visibility boundaries across detection sensors.</p>
+          <!-- View 1: Home -->
+          <section id="view-home" class="view-panel" aria-label="Home Dashboard">
+            <!-- Unified Compact Monitoring Header (Single Source of Status + Primary Controls + Durable Totals) -->
+            <section id="home-monitoring-header" class="panel compact-monitoring-header" aria-label="Monitoring Control and Summary">
+              <div class="monitoring-header-status">
+                <div class="monitoring-state-line">
+                  <span class="label">Monitoring:</span>
+                  <span id="monitoring-status" class="status-indicator">Checking...</span>
                 </div>
-                <div class="diagnostics-status-wrapper">
-                  <span class="diag-label">Overall Health:</span>
-                  <span id="sensor-overall-badge" class="health-badge badge-healthy">Checking...</span>
-                </div>
-              </div>
-              <div class="sensor-grid" id="sensor-grid">
-                <div class="sensor-pill" id="sensor-pill-filesystem">
-                  <span class="sensor-indicator dot-stopped" id="sensor-dot-filesystem"></span>
-                  <span class="sensor-name">Filesystem</span>
-                  <span class="sensor-state-badge" id="sensor-state-filesystem">STOPPED</span>
-                </div>
-                <div class="sensor-pill" id="sensor-pill-processes">
-                  <span class="sensor-indicator dot-stopped" id="sensor-dot-processes"></span>
-                  <span class="sensor-name">Processes</span>
-                  <span class="sensor-state-badge" id="sensor-state-processes">STOPPED</span>
-                </div>
-                <div class="sensor-pill" id="sensor-pill-registry">
-                  <span class="sensor-indicator dot-stopped" id="sensor-dot-registry"></span>
-                  <span class="sensor-name">Registry</span>
-                  <span class="sensor-state-badge" id="sensor-state-registry">STOPPED</span>
-                </div>
-                <div class="sensor-pill" id="sensor-pill-network">
-                  <span class="sensor-indicator dot-active" id="sensor-dot-network"></span>
-                  <span class="sensor-name">Network</span>
-                  <span class="sensor-state-badge" id="sensor-state-network">ACTIVE</span>
-                </div>
-                <div class="sensor-pill" id="sensor-pill-signatures">
-                  <span class="sensor-indicator dot-active" id="sensor-dot-signatures"></span>
-                  <span class="sensor-name">Signatures</span>
-                  <span class="sensor-state-badge" id="sensor-state-signatures">ACTIVE</span>
-                </div>
-                <div class="sensor-pill" id="sensor-pill-integrity">
-                  <span class="sensor-indicator dot-active" id="sensor-dot-integrity"></span>
-                  <span class="sensor-name">Integrity</span>
-                  <span class="sensor-state-badge" id="sensor-state-integrity">ACTIVE</span>
-                </div>
-                <div class="sensor-pill" id="sensor-pill-periodic_scans">
-                  <span class="sensor-indicator dot-stopped" id="sensor-dot-periodic_scans"></span>
-                  <span class="sensor-name">Periodic Scans</span>
-                  <span class="sensor-state-badge" id="sensor-state-periodic_scans">STOPPED</span>
+                <div class="monitoring-paths-line">
+                  <span class="label">Watch paths:</span>
+                  <span id="watch-paths" class="watch-paths-text">-</span>
                 </div>
               </div>
-              <div id="sensor-degraded-reasons-box" class="sensor-reasons-box" hidden>
-                <span class="reasons-label">Telemetry Gaps &amp; Warnings:</span>
-                <ul id="sensor-degraded-reasons-list"></ul>
+
+              <div class="monitoring-header-metrics" aria-label="Database Alert Totals">
+                <div class="compact-kpi">
+                  <span class="kpi-label">Total Alerts</span>
+                  <span id="card-total-alerts" class="kpi-value">0</span>
+                </div>
+                <div class="compact-kpi">
+                  <span class="kpi-label">High &amp; Critical</span>
+                  <span id="card-high-critical" class="kpi-value">0</span>
+                </div>
+                <div class="compact-kpi">
+                  <span class="kpi-label">Unacknowledged</span>
+                  <span id="card-unacknowledged" class="kpi-value">0</span>
+                </div>
+              </div>
+
+              <div class="monitoring-header-actions">
+                <button id="start-btn" type="button">Start Monitoring</button>
+                <button id="stop-btn" type="button" class="danger">Stop Monitoring</button>
+                <div class="export-actions">
+                  <button id="export-json-btn" type="button" class="secondary btn-sm">Export JSON</button>
+                  <button id="export-csv-btn" type="button" class="secondary btn-sm">Export CSV</button>
+                </div>
               </div>
             </section>
 
-            <!-- Existing Status Panel (preserved IDs) -->
-            <section class="panel status-panel">
-              <div class="status-row">
-                <span class="label">Monitoring:</span>
-                <span id="monitoring-status" class="status-indicator">Checking...</span>
-              </div>
-              <div class="status-row">
-                <span class="label">Watch paths:</span>
-                <span id="watch-paths">-</span>
-              </div>
-            </section>
-
-            <!-- Existing Controls Panel (preserved IDs) -->
-            <section class="controls panel">
-              <button id="start-btn">Start Monitoring</button>
-              <button id="clear-btn" class="secondary">Clear Logs</button>
-              <button id="stop-btn" class="danger">Stop Monitoring</button>
-              <div class="export-actions">
-                <button id="export-json-btn" class="secondary">Export JSON</button>
-                <button id="export-csv-btn" class="secondary">Export CSV</button>
-              </div>
-            </section>
-
-            <!-- Monitor Components Panel (preserved IDs) -->
-            <section class="panel components-panel">
-              <h2>Monitor Component Telemetry</h2>
-              <ul id="component-list"><li>Loading...</li></ul>
-            </section>
-
-            <!-- Analytics Grid (Risk, Timeline, and Category Distribution) -->
-            <section class="analytics-grid">
-              <section class="panel chart-panel">
-                <h2>Severity Distribution</h2>
-                <div class="chart-wrapper">
-                  <canvas id="risk-chart" aria-label="Alert risk distribution chart"></canvas>
-                  <div id="risk-empty-state" class="chart-empty-state" hidden>No security alerts recorded.</div>
-                </div>
-                <div id="risk-legend" class="chart-legend"></div>
-              </section>
-              <section class="panel chart-panel timeline-panel">
+            <!-- 24-Hour Persistent Alert Timeline -->
+            <section class="panel chart-panel timeline-panel">
+              <div class="timeline-header-row">
                 <h2>Alert Timeline · Last 24 Hours</h2>
-                <div class="chart-wrapper">
-                  <canvas id="timeline-chart" aria-label="Alerts per hour during the last 24 hours"></canvas>
-                  <div id="timeline-empty-state" class="chart-empty-state" hidden>No alert activity in the last 24 hours.</div>
-                </div>
-              </section>
-              <section class="panel chart-panel category-panel">
-                <h2>Detections by Category</h2>
-                <div class="chart-wrapper">
-                  <div id="category-bars-container" class="category-bars-container">
-                    <!-- Dynamically populated category breakdown -->
-                  </div>
-                  <div id="category-empty-state" class="chart-empty-state" hidden>No telemetry detections recorded.</div>
-                </div>
-              </section>
+                <span class="muted small">Persisted database counts across all recorded findings</span>
+              </div>
+              <div class="chart-wrapper">
+                <canvas id="timeline-chart" aria-label="Alerts per hour during the last 24 hours"></canvas>
+                <div id="timeline-empty-state" class="chart-empty-state" hidden>No detections yet.</div>
+              </div>
             </section>
 
-            <!-- Security Alerts Panel (Table with Fix System Actions) -->
+            <!-- Security Alerts Panel (Filters + Sort + Paging + Clear Active View) -->
             <section class="panel alerts-panel">
               <div class="section-heading">
                 <div>
                   <h2>Security Alerts</h2>
-                  <p class="muted">Select an alert to inspect its evidence or click <strong>Fix System</strong> for safe guidance.</p>
+                  <p class="muted">Filter persisted findings by time, severity, or detector. Select a row for rule/model evidence.</p>
                 </div>
-                <span id="alert-count" class="count-badge">0 alerts</span>
+                <div class="alerts-header-actions">
+                  <span id="alert-count" class="count-badge">0 alerts</span>
+                  <button id="clear-btn" type="button" class="secondary btn-sm" title="Clears only the active session alert list on Home; permanent System Logs and Audit Ledger records are retained">
+                    Clear Active Alerts
+                  </button>
+                </div>
               </div>
+
+              <!-- Cleared-in-Session Notice Banner -->
+              <div id="home-cleared-notice" class="session-cleared-banner" hidden>
+                <span>Active dashboard feed cleared for this session. Permanent history remains in System Logs and the Audit Ledger.</span>
+                <button id="home-show-cleared-btn" type="button" class="btn-secondary btn-sm">Show Historical Alerts</button>
+              </div>
+
+              <!-- Home Alert Triage Filter Bar -->
+              <div id="home-filter-bar" class="home-filter-bar" aria-label="Home Alert Filters">
+                <div class="home-filter-item home-filter-search">
+                  <label for="home-search-input">Search</label>
+                  <input id="home-search-input" type="search" class="filter-input" placeholder="Process, file, rule, hash, PID...">
+                </div>
+                <div class="home-filter-item">
+                  <label for="home-time-filter">Time</label>
+                  <select id="home-time-filter" class="filter-select">
+                    <option value="all" selected>All Time</option>
+                    <option value="1h">Last 1 Hour</option>
+                    <option value="24h">Last 24 Hours</option>
+                    <option value="7d">Last 7 Days</option>
+                  </select>
+                </div>
+                <div class="home-filter-item">
+                  <label for="home-severity-filter">Severity</label>
+                  <select id="home-severity-filter" class="filter-select">
+                    <option value="" selected>All Severities</option>
+                    <option value="Critical">Critical</option>
+                    <option value="High">High</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Low">Low</option>
+                    <option value="Informational">Informational</option>
+                  </select>
+                </div>
+                <div class="home-filter-item">
+                  <label for="home-source-filter">Detection Source</label>
+                  <select id="home-source-filter" class="filter-select">
+                    <option value="" selected>All Detectors</option>
+                    <option value="yara">YARA Signature</option>
+                    <option value="hash_ioc">Hash IOC</option>
+                    <option value="isolation_forest">Isolation Forest (ML)</option>
+                    <option value="lstm">LSTM Sequence (ML)</option>
+                    <option value="heuristic">Heuristic</option>
+                    <option value="integrity">Integrity Monitor</option>
+                    <option value="correlated">Correlated</option>
+                  </select>
+                </div>
+                <div class="home-filter-item">
+                  <label for="home-sort-select">Sort By</label>
+                  <select id="home-sort-select" class="filter-select">
+                    <option value="time:desc" selected>Newest First</option>
+                    <option value="time:asc">Oldest First</option>
+                    <option value="risk_score:desc">Highest Risk Score</option>
+                    <option value="severity:desc">Highest Severity</option>
+                  </select>
+                </div>
+                <div class="home-filter-actions">
+                  <button id="home-filter-reset-btn" type="button" class="btn-secondary btn-sm">Reset</button>
+                </div>
+              </div>
+
+              <!-- Database Offline / Error Banner -->
+              <div id="home-db-error-banner" class="confirm-error-banner" role="alert" hidden>
+                <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+                </svg>
+                <span id="home-db-error-text">Unable to load persisted alerts from database.</span>
+                <button id="home-retry-btn" type="button" class="btn-secondary btn-sm">Retry</button>
+              </div>
+
               <div class="table-scroll">
                 <table>
                   <thead>
@@ -300,22 +283,50 @@
                     </tr>
                   </thead>
                   <tbody id="activity-table-body">
-                    <tr><td colspan="8" class="empty-state">Loading alerts...</td></tr>
+                    <tr><td colspan="8" class="empty-state">Loading persisted alerts...</td></tr>
                   </tbody>
                 </table>
               </div>
+
+              <!-- Home Pagination Footer -->
+              <div id="home-pagination-bar" class="logs-pagination-bar">
+                <div class="pagination-info">
+                  <span id="home-range-text">Showing 0–0 of 0 alerts</span>
+                </div>
+                <div class="pagination-controls">
+                  <button id="home-prev-page-btn" type="button" class="page-btn" disabled>‹ Previous</button>
+                  <span id="home-page-indicator" class="page-indicator">Page 1 of 1</span>
+                  <button id="home-next-page-btn" type="button" class="page-btn" disabled>Next ›</button>
+                </div>
+                <div class="pagination-size">
+                  <label for="home-page-size-select">Per page:</label>
+                  <select id="home-page-size-select" class="page-size-select">
+                    <option value="15">15</option>
+                    <option value="25" selected>25</option>
+                    <option value="50">50</option>
+                  </select>
+                </div>
+              </div>
             </section>
+
+            <!-- Fixed/Floating Quick Fix Action Button -->
+            <button id="floating-quick-fix-btn" type="button" class="floating-quick-fix-btn" aria-label="Quick Fix Guidance" title="Open targeted remediation guidance">
+              <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <path d="M9 12l2 2 4-4"/>
+              </svg>
+              <span class="quick-fix-text">Quick Fix</span>
+            </button>
           </section>
 
-          <!-- View 2: System Logs (Phase 3 Persistent Database-Backed Event Browsing) -->
+          <!-- View 2: System Logs (Persistent Database-Backed Event Browsing) -->
           <section id="view-logs" class="view-panel" aria-label="System Logs" hidden>
-            
-            <!-- Audit Ledger & Database Architecture Status Banner -->
-            <div class="logs-architecture-banner panel">
+            <!-- Concise Logs Header + Expandable System Health Details -->
+            <div class="logs-concise-header panel">
               <div class="logs-arch-header">
                 <div>
                   <h2 class="panel-title">System &amp; Audit Logs</h2>
-                  <p class="muted">Fast SQLite indexing and search across host events, sensor telemetry, and administrative actions.</p>
+                  <p class="muted">Search persisted security findings, sensor events, and administrative audit records.</p>
                 </div>
                 <div class="logs-arch-pills">
                   <span id="logs-db-status-badge" class="health-badge badge-healthy" title="SQLite WAL Database State">Connected (SQLite WAL)</span>
@@ -323,12 +334,37 @@
                   <span id="logs-total-count-badge" class="metric-pill">0 Events Indexed</span>
                 </div>
               </div>
-              <div class="audit-ledger-notice">
-                <span class="notice-icon" aria-hidden="true">🔒</span>
-                <span class="notice-text">
-                  <strong>Integrity Boundary Notice:</strong> The HMAC-signed append-only ledger (<code>audit_ledger.jsonl</code>) is the cryptographically protected authority. The SQLite database is an indexed search cache for fast retrieval and does not replace the ledger's tamper-evident guarantees.
-                </span>
-              </div>
+              <details id="logs-health-details" class="system-health-details">
+                <summary class="system-health-summary">System health details</summary>
+                <div class="system-health-body">
+                  <div class="audit-ledger-notice">
+                    <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                    </svg>
+                    <span class="notice-text">
+                      <strong>Integrity Boundary Notice:</strong> The HMAC-signed append-only ledger (<code>audit_ledger.jsonl</code>) is the cryptographically protected authority. The SQLite database is an indexed search cache for fast retrieval and does not replace the ledger's tamper-evident guarantees.
+                    </span>
+                  </div>
+                  <div class="audit-status-metrics">
+                    <div class="metric-item">
+                      <span class="metric-label">Ledger Integrity</span>
+                      <span id="logs-ledger-integrity" class="metric-value">Active (HMAC Verified)</span>
+                    </div>
+                    <div class="metric-item">
+                      <span class="metric-label">Security Mode</span>
+                      <span id="logs-ledger-mode" class="metric-value">windows_enforced</span>
+                    </div>
+                    <div class="metric-item">
+                      <span class="metric-label">Checkpoint Storage</span>
+                      <span id="logs-ledger-protection" class="metric-value">DPAPI Protected</span>
+                    </div>
+                    <div class="metric-item">
+                      <span class="metric-label">Recorded Sequence</span>
+                      <span id="logs-ledger-records" class="metric-value">Synchronizing...</span>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <!-- Search, Filter & Export Controls Panel -->
@@ -336,26 +372,30 @@
               <div class="filter-controls-header">
                 <h3>Search &amp; Filter Events</h3>
                 <div class="filter-export-buttons">
-                  <button id="logs-export-csv-btn" class="btn-export" title="Export currently filtered results as sanitized CSV">
-                    📥 Export CSV
+                  <button id="logs-export-csv-btn" type="button" class="btn-export" title="Export currently filtered results as sanitized CSV">
+                    <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    <span>Export CSV</span>
                   </button>
-                  <button id="logs-export-json-btn" class="btn-export" title="Export currently filtered results as JSON">
-                    📥 Export JSON
+                  <button id="logs-export-json-btn" type="button" class="btn-export" title="Export currently filtered results as JSON">
+                    <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    <span>Export JSON</span>
                   </button>
                 </div>
               </div>
-              
+
               <div class="logs-filter-grid">
-                <!-- Search Text Input -->
                 <div class="filter-group filter-search-group">
                   <label for="logs-search-input">Text Search</label>
                   <div class="search-input-wrapper">
                     <input id="logs-search-input" type="text" placeholder="Search by PID, process, file, finding ID, or message..." class="filter-input">
-                    <button id="logs-clear-search-btn" class="clear-search-btn" title="Clear search text" hidden>×</button>
+                    <button id="logs-clear-search-btn" type="button" class="clear-search-btn" title="Clear search text" hidden>×</button>
                   </div>
                 </div>
 
-                <!-- Date Range Preset -->
                 <div class="filter-group">
                   <label for="logs-date-preset">Time Range</label>
                   <select id="logs-date-preset" class="filter-select">
@@ -367,7 +407,6 @@
                   </select>
                 </div>
 
-                <!-- Custom Date Inputs (hidden by default) -->
                 <div id="logs-custom-date-container" class="filter-group custom-date-group" hidden>
                   <label>Custom UTC Range</label>
                   <div class="custom-date-inputs">
@@ -377,7 +416,6 @@
                   </div>
                 </div>
 
-                <!-- Severity Filter -->
                 <div class="filter-group">
                   <label for="logs-severity-filter">Severity</label>
                   <select id="logs-severity-filter" class="filter-select">
@@ -390,7 +428,6 @@
                   </select>
                 </div>
 
-                <!-- Source Filter -->
                 <div class="filter-group">
                   <label for="logs-source-filter">Telemetry Source</label>
                   <select id="logs-source-filter" class="filter-select">
@@ -407,7 +444,6 @@
                   </select>
                 </div>
 
-                <!-- Event Type Filter -->
                 <div class="filter-group">
                   <label for="logs-type-filter">Event Type</label>
                   <select id="logs-type-filter" class="filter-select">
@@ -420,12 +456,11 @@
                   </select>
                 </div>
 
-                <!-- Action Buttons -->
                 <div class="filter-group filter-actions-group">
                   <label>&nbsp;</label>
                   <div class="filter-btn-row">
-                    <button id="logs-apply-btn" class="btn-primary-magenta">Apply Filters</button>
-                    <button id="logs-reset-btn" class="btn-secondary">Reset</button>
+                    <button id="logs-apply-btn" type="button" class="btn-primary-magenta">Apply Filters</button>
+                    <button id="logs-reset-btn" type="button" class="btn-secondary">Reset</button>
                   </div>
                 </div>
               </div>
@@ -433,59 +468,61 @@
 
             <!-- Table & States Panel -->
             <section class="panel logs-table-panel" aria-label="Events Table">
-              <!-- Loading State -->
               <div id="logs-loading-state" class="table-state-box" hidden>
                 <div class="spinner-magenta" aria-hidden="true"></div>
                 <p>Searching system event logs...</p>
               </div>
 
-              <!-- Empty State -->
               <div id="logs-empty-state" class="table-state-box" hidden>
-                <div class="empty-state-icon" aria-hidden="true">🔍</div>
+                <div class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                  </svg>
+                </div>
                 <h3>No log events match your filter criteria</h3>
                 <p class="muted">Try expanding your time interval, clearing search terms, or resetting severity filters.</p>
-                <button id="logs-empty-reset-btn" class="btn-secondary">Reset Filters</button>
+                <button id="logs-empty-reset-btn" type="button" class="btn-secondary">Reset Filters</button>
               </div>
 
-              <!-- Database Offline / Error State -->
               <div id="logs-error-state" class="table-state-box error-box" hidden>
-                <div class="error-state-icon" aria-hidden="true">⚠️</div>
+                <div class="error-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                    <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+                  </svg>
+                </div>
                 <h3 id="logs-error-title">Unable to query system logs</h3>
                 <p id="logs-error-desc" class="muted">The SQLite database connection or query encountered an error.</p>
-                <button id="logs-retry-btn" class="btn-secondary">Retry Query</button>
+                <button id="logs-retry-btn" type="button" class="btn-secondary">Retry Query</button>
               </div>
 
-              <!-- Log Events Table -->
               <div class="table-responsive">
                 <table id="logs-events-table" class="data-table logs-table">
                   <thead>
                     <tr>
                       <th scope="col" style="width: 170px;">Timestamp</th>
-                      <th scope="col" style="width: 110px;">Severity</th>
+                      <th scope="col" style="width: 120px;">Severity</th>
                       <th scope="col" style="width: 130px;">Source / Type</th>
                       <th scope="col" style="width: 180px;">Target Resource</th>
                       <th scope="col">Message</th>
-                      <th scope="col" style="width: 150px;">Ledger Authority</th>
+                      <th scope="col" style="width: 160px;">Ledger Authority</th>
                       <th scope="col" style="width: 90px; text-align: center;">Actions</th>
                     </tr>
                   </thead>
-                  <tbody id="logs-table-body">
-                    <!-- Populated dynamically by script.js -->
-                  </tbody>
+                  <tbody id="logs-table-body"></tbody>
                 </table>
               </div>
 
-              <!-- Pagination Controls Bar -->
               <div class="logs-pagination-bar">
                 <div class="pagination-info">
                   <span id="logs-range-text">Showing 0–0 of 0 events</span>
                 </div>
                 <div class="pagination-controls">
-                  <button id="logs-first-page-btn" class="page-btn" title="First Page" disabled>«</button>
-                  <button id="logs-prev-page-btn" class="page-btn" title="Previous Page" disabled>‹ Previous</button>
+                  <button id="logs-first-page-btn" type="button" class="page-btn" title="First Page" disabled>«</button>
+                  <button id="logs-prev-page-btn" type="button" class="page-btn" title="Previous Page" disabled>‹ Previous</button>
                   <span id="logs-page-indicator" class="page-indicator">Page 1 of 1</span>
-                  <button id="logs-next-page-btn" class="page-btn" title="Next Page" disabled>Next ›</button>
-                  <button id="logs-last-page-btn" class="page-btn" title="Last Page" disabled>»</button>
+                  <button id="logs-next-page-btn" type="button" class="page-btn" title="Next Page" disabled>Next ›</button>
+                  <button id="logs-last-page-btn" type="button" class="page-btn" title="Last Page" disabled>»</button>
                 </div>
                 <div class="pagination-size">
                   <label for="logs-page-size-select">Per page:</label>
@@ -498,115 +535,131 @@
                 </div>
               </div>
             </section>
-
-            <!-- Preserved Audit Ledger Information Panel (Real Runtime Status) -->
-            <section class="panel audit-status-panel">
-              <h3>Authoritative Tamper-Evident Audit Ledger Status</h3>
-              <p class="muted">The underlying ledger records host events in an append-only JSONL format with HMAC checkpoints and Windows DPAPI protected keys.</p>
-              <div class="audit-status-metrics">
-                <div class="metric-item">
-                  <span class="metric-label">Ledger Integrity</span>
-                  <span id="logs-ledger-integrity" class="metric-value">Active (HMAC Verified)</span>
-                </div>
-                <div class="metric-item">
-                  <span class="metric-label">Security Mode</span>
-                  <span id="logs-ledger-mode" class="metric-value">windows_enforced</span>
-                </div>
-                <div class="metric-item">
-                  <span class="metric-label">Checkpoint Storage</span>
-                  <span id="logs-ledger-protection" class="metric-value">DPAPI Protected</span>
-                </div>
-                <div class="metric-item">
-                  <span class="metric-label">Recorded Sequence</span>
-                  <span id="logs-ledger-records" class="metric-value">Synchronizing...</span>
-                </div>
-              </div>
-            </section>
           </section>
 
-          <!-- View 3: Permission Manager & Controlled Response Actions (Phase 4) -->
+          <!-- View 3: Permission Manager (Area 1: HIDS Response Controls | Area 2: Windows Security Settings) -->
           <section id="view-permissions" class="view-panel" aria-label="Permission Manager" hidden>
-            
-            <!-- Architecture & Authority Banner -->
-            <div class="perm-architecture-banner panel">
-              <div class="perm-arch-header">
-                <div>
-                  <h2 class="panel-title">Permission Manager &amp; Response Policy</h2>
-                  <p class="muted">Controlled process containment, monitored quarantine storage oversight, and verified artifact restoration.</p>
-                </div>
-                <div class="perm-arch-pills">
-                  <span id="perm-arch-kill-badge" class="health-badge badge-safe">Termination: Disabled (Safe Default)</span>
-                  <span id="perm-arch-quar-badge" class="health-badge badge-healthy">Quarantine: Active</span>
-                  <span id="perm-arch-audit-badge" class="health-badge badge-healthy">Fail-Closed Audit Enforced</span>
-                </div>
+            <div class="perm-top-header panel">
+              <div>
+                <h2 id="response-policy-title">Permission Manager &amp; Response Policy</h2>
+                <p class="muted">App-level HIDS response controls are separated from host-level Windows security settings for clarity and safety.</p>
               </div>
-              <div class="perm-policy-notice">
-                <span class="notice-icon" aria-hidden="true">🛡️</span>
-                <span class="notice-text">
-                  <strong>Controlled Containment Principle:</strong> Detection is separated from permission to act. Alert severity alone never authorizes containment. Destructive actions require explicit human confirmation, target revalidation, and mandatory audit recording.
-                </span>
-              </div>
+              <span id="policy-save-status" class="policy-save-status" role="status" aria-live="polite">Loading settings…</span>
             </div>
 
-            <!-- Real Backend Policy & Thresholds Grid -->
-            <section class="panel policy-overview-panel">
+            <!-- AREA 1: HIDS Response Controls (Controls App Behavior Only) -->
+            <div id="perm-area-hids-controls" class="perm-area-wrapper" aria-labelledby="perm-area-hids-title">
+              <div class="perm-area-header">
+                <div>
+                  <span class="area-badge">AREA 1 · HIDS APPLICATION CONTROLS</span>
+                  <h2 id="perm-area-hids-title">HIDS Response Controls</h2>
+                  <p class="muted small">Configures how HIDS evaluates anomalies, quarantines threat artifacts, and handles process termination inside this application.</p>
+                </div>
+              </div>
+
+              <!-- Detection (ML Anomaly Detection + Prominent Status + Collapsed Model Details) -->
+              <section id="perm-section-detection" class="panel perm-group-panel" aria-labelledby="perm-detection-heading">
               <div class="section-heading-row">
                 <div>
-                  <h3>Effective Response Policy Settings</h3>
-                  <p class="muted">Active containment policies enforced on the server.</p>
+                  <span class="group-eyebrow">1 · DETECTION</span>
+                  <h3 id="perm-detection-heading">Machine Learning Anomaly Detection</h3>
                 </div>
-                <span class="badge-source-note">Source: config.ini [RESPONSE]</span>
+                <span id="ml-pipeline-state" class="health-badge badge-warning">Checking...</span>
               </div>
-              <div class="policy-grid">
-                <div class="policy-card">
-                  <div class="policy-header">
-                    <span class="policy-title">Automated Process Termination</span>
-                    <span class="status-badge badge-safe" id="perm-kill-policy">Disabled (Safe Default)</span>
-                  </div>
-                  <p class="policy-detail">Termination is disabled by default. When enabled, requires Critical severity (confidence &ge; 0.90). Revalidates PID creation time and executable identity before acting.</p>
-                  <div class="policy-meta-tag">12 Critical System Processes Protected</div>
-                </div>
 
-                <div class="policy-card">
-                  <div class="policy-header">
-                    <span class="policy-title">File Quarantine Storage</span>
-                    <span class="status-badge badge-active" id="perm-quarantine-dir">quarantine/ (Active)</span>
+              <div class="policy-toggle-list">
+                <label class="policy-toggle-row" for="perm-anomaly-policy-toggle">
+                  <div class="toggle-text-col">
+                    <span class="policy-toggle-label">Anomaly detection (Isolation Forest + LSTM)</span>
+                    <span class="policy-toggle-hint muted small">Evaluates statistical deviations and behavioral sequences after signature checks. Separate from process containment.</span>
                   </div>
-                  <p class="policy-detail">High/Critical confirmed file threats are isolated into quarantine with restricted NTFS DACLs and SHA-256 metadata preservation.</p>
-                  <div class="policy-meta-tag">Automatic Containment for High &amp; Critical</div>
-                </div>
+                  <input id="perm-anomaly-policy-toggle" class="policy-switch" type="checkbox" role="switch" disabled aria-describedby="policy-save-status">
+                </label>
+              </div>
 
-                <div class="policy-card">
-                  <div class="policy-header">
-                    <span class="policy-title">ML Anomaly Policy</span>
-                    <span class="status-badge badge-active" id="perm-ml-mode">Shadow Mode (Alert-Only)</span>
-                  </div>
-                  <p class="policy-detail">Heuristic Isolation Forest and LSTM sequence anomalies produce diagnostic alerts and are strictly prohibited from authorizing automated containment.</p>
-                  <div class="policy-meta-tag">Alert-Only Guardrail Active</div>
-                </div>
+              <div class="alert-only-notice-box">
+                <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
+                </svg>
+                <span class="notice-text">
+                  <strong>Alert-Only Guardrail:</strong> ML anomaly detections generate alerts for investigation only and never trigger automatic process termination or quarantine.
+                </span>
+              </div>
 
-                <div class="policy-card">
-                  <div class="policy-header">
-                    <span class="policy-title">Access Controls &amp; Audit Safeguard</span>
-                    <span class="status-badge badge-active" id="perm-acl-status">Enforced</span>
+              <details id="ml-details-collapse" class="ml-details-collapse">
+                <summary class="ml-details-summary">Model calibration &amp; threshold details</summary>
+                <div id="ml-diagnostic-details" class="ml-details-content">
+                  <div class="ml-status-grid">
+                    <div class="ml-stat-item">
+                      <span class="ml-stat-label">Isolation Forest</span>
+                      <span id="ml-if-state" class="ml-stat-value">Checking...</span>
+                    </div>
+                    <div class="ml-stat-item">
+                      <span class="ml-stat-label">LSTM Sequence Model</span>
+                      <span id="ml-lstm-state" class="ml-stat-value">Checking...</span>
+                    </div>
+                    <div class="ml-stat-item">
+                      <span class="ml-stat-label">Model Version</span>
+                      <span id="ml-model-version" class="ml-stat-value monospace">v1.0.0</span>
+                    </div>
+                    <div class="ml-stat-item">
+                      <span class="ml-stat-label">Last Baseline Calibration</span>
+                      <span id="ml-last-trained" class="ml-stat-value">Not calibrated</span>
+                    </div>
+                    <div class="ml-stat-item">
+                      <span class="ml-stat-label">Containment Guardrail</span>
+                      <span id="ml-containment-guardrail" class="ml-stat-value">Prohibited (Alert-Only)</span>
+                    </div>
                   </div>
-                  <p class="policy-detail">Ledger keys secured via Windows DPAPI and SYSTEM/Administrators-only DACLs. If audit recording fails, actions fail closed.</p>
-                  <div class="policy-meta-tag">Fail-Closed Policy Active</div>
+                  <p id="ml-unavailable-reason" class="muted small">Baseline model calibration status information will appear here.</p>
+                  <p id="ml-threshold-info" class="muted small"></p>
                 </div>
+              </details>
+            </section>
+
+            <!-- Group 2: Automatic Response (Clearly Separate from Anomaly Detection) -->
+            <section id="perm-section-response" class="panel perm-group-panel" aria-labelledby="perm-response-heading">
+              <div class="section-heading-row">
+                <div>
+                  <span class="group-eyebrow">2 · AUTOMATIC RESPONSE</span>
+                  <h3 id="perm-response-heading">Automated Containment Policies</h3>
+                </div>
+                <span class="health-badge badge-safe">13 Core OS Processes Protected</span>
+              </div>
+
+              <div class="policy-toggle-list">
+                <label class="policy-toggle-row" for="perm-quarantine-policy-toggle">
+                  <div class="toggle-text-col">
+                    <span class="policy-toggle-label">Allow automatic file quarantine</span>
+                    <span class="policy-toggle-hint muted small">Isolates confirmed high-risk files into restricted quarantine storage with SHA-256 verification.</span>
+                  </div>
+                  <input id="perm-quarantine-policy-toggle" class="policy-switch" type="checkbox" role="switch" disabled aria-describedby="policy-save-status">
+                </label>
+                <label class="policy-toggle-row" for="perm-kill-policy-toggle">
+                  <div class="toggle-text-col">
+                    <span class="policy-toggle-label">Allow automated process termination</span>
+                    <span class="policy-toggle-hint muted small">Disabled by default. Applies only to confirmed non-ML severe threats; critical Windows processes remain protected.</span>
+                  </div>
+                  <input id="perm-kill-policy-toggle" class="policy-switch" type="checkbox" role="switch" disabled aria-describedby="policy-save-status">
+                </label>
               </div>
             </section>
 
-            <!-- Quarantine Directory Storage & Health Panel -->
-            <section class="panel perm-storage-panel">
+            <!-- Group 3: Quarantine Management & Inventory -->
+            <section id="perm-section-quarantine" class="panel perm-group-panel" aria-labelledby="perm-quarantine-heading">
               <div class="section-heading-row">
                 <div>
-                  <h3>Monitored Quarantine Directory Status</h3>
-                  <p class="muted">Storage metrics and security controls for isolated threat artifacts.</p>
+                  <span class="group-eyebrow">3 · QUARANTINE</span>
+                  <h3 id="perm-quarantine-heading">Quarantine Storage &amp; Inventory</h3>
                 </div>
-                <button id="perm-refresh-quarantine-btn" class="btn-secondary btn-sm" title="Refresh quarantine inventory">
-                  🔄 Refresh Inventory
+                <button id="perm-refresh-quarantine-btn" type="button" class="btn-secondary btn-sm" title="Refresh quarantine inventory">
+                  <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                  </svg>
+                  <span>Refresh Inventory</span>
                 </button>
               </div>
+
               <div class="perm-storage-grid">
                 <div class="storage-metric-card">
                   <span class="metric-label">Quarantine Storage Path</span>
@@ -625,36 +678,33 @@
                   <span id="perm-storage-acl" class="metric-value badge-safe-text">Protected DACL (SYSTEM &amp; Admin)</span>
                 </div>
               </div>
-            </section>
 
-            <!-- Quarantine Artifacts Inventory Table -->
-            <section class="panel perm-inventory-panel">
-              <div class="section-heading-row">
-                <div>
-                  <h3>Quarantine Artifacts Inventory</h3>
-                  <p class="muted">Review isolated threats, verify cryptographic hashes, and restore false positives.</p>
-                </div>
-              </div>
-
-              <!-- Loading & Empty States -->
               <div id="perm-quarantine-loading" class="table-state-box" hidden>
                 <div class="spinner-magenta" aria-hidden="true"></div>
                 <p>Reading quarantine storage inventory...</p>
               </div>
 
               <div id="perm-quarantine-empty" class="table-state-box" hidden>
-                <div class="empty-state-icon" aria-hidden="true">📦</div>
+                <div class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                  </svg>
+                </div>
                 <h3>Quarantine storage is empty</h3>
                 <p class="muted">No threat files are currently isolated in the quarantine directory.</p>
               </div>
 
               <div id="perm-quarantine-error" class="table-state-box error-box" hidden>
-                <div class="error-state-icon" aria-hidden="true">⚠️</div>
+                <div class="error-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                    <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+                  </svg>
+                </div>
                 <h3 id="perm-quarantine-error-title">Unable to read quarantine directory</h3>
                 <p id="perm-quarantine-error-desc" class="muted">Check quarantine directory permissions or configuration.</p>
               </div>
 
-              <!-- Inventory Table -->
               <div class="table-responsive">
                 <table id="perm-quarantine-table" class="data-table">
                   <thead>
@@ -665,31 +715,32 @@
                       <th scope="col" style="width: 140px;">Quarantined At</th>
                       <th scope="col">Detection Reason</th>
                       <th scope="col" style="width: 100px;">Review Status</th>
-                      <th scope="col" style="width: 160px; text-align: center;">Authorized Actions</th>
+                      <th scope="col" style="width: 170px; text-align: center;">Authorized Actions</th>
                     </tr>
                   </thead>
-                  <tbody id="perm-quarantine-table-body">
-                    <!-- Populated dynamically -->
-                  </tbody>
+                  <tbody id="perm-quarantine-table-body"></tbody>
                 </table>
               </div>
             </section>
 
-            <!-- Controlled Manual Process Containment Section -->
-            <section class="panel perm-manual-panel">
+            <!-- Group 4: Manual Actions -->
+            <section id="perm-section-manual" class="panel perm-group-panel perm-manual-panel" aria-labelledby="perm-manual-heading">
               <div class="section-heading-row">
                 <div>
-                  <h3>Authorized Manual Process Containment</h3>
-                  <p class="muted">Targeted process termination when authorized by incident response policy.</p>
+                  <span class="group-eyebrow">4 · MANUAL ACTIONS</span>
+                  <h3 id="perm-manual-heading">Authorized Manual Process Containment</h3>
                 </div>
                 <span class="warning-tag">Revalidation &amp; Audit Enforced</span>
               </div>
 
               <div class="manual-containment-box">
                 <div class="containment-warning-notice">
-                  <span class="notice-icon" aria-hidden="true">⚠️</span>
+                  <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                    <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+                  </svg>
                   <span>
-                    <strong>Strict Safeguards:</strong> Process termination is <em>irreversible</em>. HIDS revalidates PID start time and executable path immediately prior to signal delivery to prevent PID reuse. Critical Windows processes (<code>svchost.exe</code>, <code>explorer.exe</code>, etc.) cannot be terminated under any circumstances.
+                    <strong>Strict Safeguards:</strong> Process termination is <em>irreversible</em>. HIDS revalidates PID start time and executable path immediately prior to signal delivery to prevent PID reuse. Critical Windows processes (<code>svchost.exe</code>, <code>explorer.exe</code>, etc.) cannot be terminated.
                   </span>
                 </div>
 
@@ -707,20 +758,59 @@
                     <input id="perm-manual-just-input" type="text" placeholder="Mandatory explanation for containment..." class="form-input">
                   </div>
                   <div class="form-action-group">
-                    <button id="perm-manual-terminate-btn" class="btn-danger-magenta">
-                      🛑 Terminate Process
+                    <button id="perm-manual-terminate-btn" type="button" class="btn-danger-magenta">
+                      <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/>
+                      </svg>
+                      <span>Terminate Process</span>
                     </button>
                   </div>
                 </div>
               </div>
             </section>
+            </div><!-- End Area 1: HIDS Response Controls -->
 
+            <!-- AREA 2: Windows Security Settings (Host OS Configuration Review) -->
+            <div id="perm-area-windows-settings" class="perm-area-wrapper" aria-labelledby="perm-area-winsec-title">
+              <div class="perm-area-header">
+                <div>
+                  <span class="area-badge area-badge-host">AREA 2 · HOST OPERATING SYSTEM REVIEW</span>
+                  <h2 id="perm-area-winsec-title">Windows Security Settings</h2>
+                  <p class="muted small">Inspects Windows host protections in read-only mode. Host configuration changes occur in Windows Settings (requires Windows administrator privileges where needed).</p>
+                </div>
+                <div class="winsec-header-actions">
+                  <span id="winsec-checked-at" class="muted small"></span>
+                  <button id="perm-refresh-winsec-btn" type="button" class="btn-secondary btn-sm" title="Re-check Windows host security settings">
+                    <svg class="btn-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                    </svg>
+                    <span>Refresh Host Checks</span>
+                  </button>
+                </div>
+              </div>
+
+              <section class="panel perm-group-panel" aria-label="Windows Security Settings Review List">
+                <div id="winsec-loading" class="table-state-box" hidden>
+                  <div class="spinner-magenta" aria-hidden="true"></div>
+                  <p>Checking Windows host security configuration...</p>
+                </div>
+
+                <div id="winsec-error" class="table-state-box error-box" hidden>
+                  <h3>Unable to inspect Windows security settings</h3>
+                  <p id="winsec-error-desc" class="muted">Could not query host settings endpoint.</p>
+                </div>
+
+                <div id="winsec-settings-grid" class="winsec-settings-grid">
+                  <!-- Populated dynamically by script.js from /api/permissions/windows-settings -->
+                </div>
+              </section>
+            </div>
           </section>
         </main>
       </div>
     </div>
 
-    <!-- Details Sidebar (Preserved & Enhanced with Response Rationale & Fix Button) -->
+    <!-- Details Sidebar (Shows Rule/Model Evidence & Direct Actions) -->
     <div id="details-backdrop" class="details-backdrop" hidden></div>
     <aside id="details-sidebar" class="details-sidebar" aria-hidden="true" aria-label="Alert Details Sidebar">
       <div class="sidebar-heading">
@@ -728,72 +818,79 @@
           <p class="eyebrow">ALERT DETAILS</p>
           <h2 id="detail-title">Select an alert</h2>
         </div>
-        <button id="close-details-btn" class="icon-button" aria-label="Close alert details">×</button>
+        <button id="close-details-btn" type="button" class="icon-button" aria-label="Close alert details">×</button>
       </div>
       <div class="detail-actions-bar">
-        <button id="detail-fix-system-btn" class="fix-btn-primary" aria-label="Open Fix System Guidance">
-          🛡️ Open Fix System Guidance
-        </button>
-        <button id="detail-view-logs-btn" class="btn-secondary btn-sm" aria-label="View in System Logs">
-          🔍 View Related Logs
-        </button>
-        <button id="detail-manage-perm-btn" class="btn-secondary btn-sm" aria-label="Manage in Permissions" hidden>
-          ⚙️ Manage Process
-        </button>
+        <button id="detail-ack-btn" type="button" class="btn-secondary btn-sm" aria-label="Acknowledge alert">Acknowledge</button>
+        <button id="detail-fix-system-btn" type="button" class="fix-btn-primary" aria-label="Open Quick Fix Guidance">Quick Fix Guidance</button>
+        <button id="detail-term-btn" type="button" class="btn-danger-magenta btn-sm" aria-label="Terminate process" hidden>Terminate Process</button>
+        <button id="detail-view-logs-btn" type="button" class="btn-secondary btn-sm" aria-label="View in System Logs">View Related Logs</button>
+        <button id="detail-manage-perm-btn" type="button" class="btn-secondary btn-sm" aria-label="Manage in Permissions" hidden>Manage Process</button>
       </div>
       <div id="detail-content" class="detail-content">
-        <p class="muted">Click a row in the alerts table to inspect full event details.</p>
+        <p class="muted">Click a row in the alerts table to inspect rule, model, and forensic evidence.</p>
       </div>
     </aside>
 
-    <!-- Fix System Drawer & Backdrop (Phase 2 Guided Remediation) -->
+    <!-- Quick Fix / Fix System Drawer & Backdrop -->
     <div id="fix-system-backdrop" class="fix-system-backdrop" hidden></div>
     <aside id="fix-system-drawer" class="fix-system-drawer" aria-hidden="true" aria-label="Fix System Guidance Drawer">
       <div class="drawer-header">
         <div>
-          <span class="drawer-eyebrow">SAFE INVESTIGATION &amp; REMEDIATION ADVISORY</span>
-          <h2 id="fix-system-title">Fix System Guidance</h2>
+          <span class="drawer-eyebrow">TARGETED REMEDIATION &amp; VERIFICATION ADVISORY</span>
+          <h2 id="fix-system-title">Quick Fix Guidance</h2>
         </div>
-        <button id="close-fix-system-btn" class="icon-button" aria-label="Close Fix System Guidance">×</button>
+        <button id="close-fix-system-btn" type="button" class="icon-button" aria-label="Close Fix System Guidance">×</button>
       </div>
       <div class="drawer-body">
-        <!-- Safety Advisory Notice -->
         <div class="safety-advisory-banner">
-          <div class="advisory-icon" aria-hidden="true">🛡️</div>
+          <div class="advisory-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+          </div>
           <div class="advisory-text">
-            <strong>Advisory &amp; Manual Verification Only:</strong> HIDS never executes commands, modifies files, terminates processes, or changes Windows settings automatically. Review each step and verify evidence before manual execution. HIDS cannot guarantee detection or remediation of all zero-day attacks.
+            <strong>Human-Verified Actions Only:</strong> HIDS never runs commands, deletes files, or kills processes silently. Review the target below and confirm any host action before execution.
           </div>
         </div>
 
-        <!-- Finding Overview Summary -->
+        <!-- Specific Alert Target & Why Flagged -->
         <div id="fix-overview-card" class="fix-overview-card">
           <div class="fix-meta-row">
             <span class="fix-meta-item">Target: <strong id="fix-target-name">—</strong></span>
             <span class="fix-meta-item">Severity: <span id="fix-severity-badge" class="risk-badge">—</span></span>
             <span class="fix-meta-item">Risk Score: <strong id="fix-risk-score">0</strong>/100</span>
           </div>
-          <p id="fix-explanation" class="fix-explanation-text">Loading tailored guidance...</p>
+          <p id="fix-target-detail" class="fix-target-detail monospace muted small" hidden></p>
+          <div class="fix-why-flagged-block">
+            <span class="rationale-label">Why this alert was flagged:</span>
+            <p id="fix-explanation" class="fix-explanation-text">Loading tailored guidance...</p>
+          </div>
           <div id="fix-policy-rationale-box" class="fix-rationale-box">
             <span class="rationale-label">Response Policy Rationale:</span>
             <p id="fix-policy-rationale">—</p>
           </div>
           <div id="fix-telemetry-gaps-box" class="fix-gaps-box" hidden>
-            <span class="gaps-label">⚠️ Telemetry Availability Limitations:</span>
+            <span class="gaps-label">Telemetry Availability Limitations:</span>
             <ul id="fix-telemetry-gaps-list"></ul>
           </div>
         </div>
 
-        <!-- Tailored Recommended Steps -->
+        <!-- Explicit Recommended Containment Actions (Requires Confirmation Modal) -->
+        <div id="fix-recommended-actions-box" class="fix-recommended-actions-box" hidden>
+          <h3>Recommended Containment Action (Confirmation Required)</h3>
+          <div id="fix-recommended-actions-list" class="fix-recommended-actions-list"></div>
+        </div>
+
+        <!-- Ordered Investigation & Remediation Steps -->
         <div class="fix-steps-container">
-          <h3>Recommended Remediation &amp; Verification Steps</h3>
-          <div id="fix-steps-list" class="fix-steps-list">
-            <!-- Dynamically populated steps -->
-          </div>
+          <h3>Ordered Verification &amp; Remediation Steps</h3>
+          <div id="fix-steps-list" class="fix-steps-list"></div>
         </div>
       </div>
     </aside>
 
-    <!-- Log Event Detail Drawer & Backdrop (Phase 3 System Logs) -->
+    <!-- Log Event Detail Drawer & Backdrop -->
     <div id="log-detail-backdrop" class="log-detail-backdrop" hidden></div>
     <aside id="log-detail-drawer" class="log-detail-drawer" aria-hidden="true" aria-label="System Log Event Detail">
       <div class="drawer-header">
@@ -801,16 +898,12 @@
           <span class="drawer-eyebrow">SYSTEM LOG EVENT INSPECTION</span>
           <h2 id="log-detail-title">Event Details</h2>
         </div>
-        <button id="close-log-detail-btn" class="icon-button" aria-label="Close Event Details">×</button>
+        <button id="close-log-detail-btn" type="button" class="icon-button" aria-label="Close Event Details">×</button>
       </div>
       <div class="drawer-body">
         <div class="detail-actions-bar">
-          <button id="log-detail-guidance-btn" class="fix-btn-primary" aria-label="Open Fix System Guidance">
-            🛡️ Open Fix System Guidance
-          </button>
-          <button id="log-detail-permissions-btn" class="btn-secondary btn-sm" aria-label="Manage in Permission Controls" hidden>
-            ⚙️ Permission Controls
-          </button>
+          <button id="log-detail-guidance-btn" type="button" class="fix-btn-primary" aria-label="Open Quick Fix Guidance">Quick Fix Guidance</button>
+          <button id="log-detail-permissions-btn" type="button" class="btn-secondary btn-sm" aria-label="Manage in Permission Controls" hidden>Permission Controls</button>
         </div>
 
         <div id="log-detail-overview-card" class="log-detail-overview-card">
@@ -849,7 +942,6 @@
           </div>
         </div>
 
-        <!-- Ledger Integrity Cross-Reference Banner -->
         <div id="log-detail-ledger-banner" class="ledger-crossref-banner">
           <div class="ledger-banner-header">
             <span class="ledger-banner-title">Audit Ledger Link:</span>
@@ -858,22 +950,19 @@
           <p id="log-detail-ledger-note" class="muted small">—</p>
         </div>
 
-        <!-- Data Availability Limitations -->
         <div id="log-detail-availability-box" class="fix-gaps-box" hidden>
-          <span class="gaps-label">⚠️ Telemetry Availability Status:</span>
+          <span class="gaps-label">Telemetry Availability Status:</span>
           <ul id="log-detail-availability-list"></ul>
         </div>
 
-        <!-- Structured Evidence JSON -->
         <div class="json-viewer-section">
           <div class="json-viewer-header">
             <h3>Structured Evidence</h3>
-            <button id="copy-log-evidence-btn" class="btn-copy-sm" title="Copy evidence JSON">📋 Copy JSON</button>
+            <button id="copy-log-evidence-btn" type="button" class="btn-copy-sm" title="Copy evidence JSON">Copy JSON</button>
           </div>
           <pre id="log-detail-evidence-pre" class="json-code-box">{}</pre>
         </div>
 
-        <!-- Additional Metadata JSON (if available) -->
         <div id="log-detail-metadata-section" class="json-viewer-section" hidden>
           <div class="json-viewer-header">
             <h3>Metadata &amp; Context</h3>
@@ -883,15 +972,15 @@
       </div>
     </aside>
 
-    <!-- Phase 4: Action Confirmation Dialog Modal & Backdrop -->
-    <div id="action-confirm-backdrop" class="modal-backdrop" hidden></div>
+    <!-- Action Confirmation Dialog Modal & Backdrop -->
+    <div id="action-confirm-backdrop" class="modal-backdrop" onclick="closeActionConfirmModal()" hidden></div>
     <div id="action-confirm-modal" class="action-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" hidden>
       <div class="modal-header">
         <div class="modal-title-row">
           <span id="confirm-modal-action-badge" class="action-badge badge-danger">DESTRUCTIVE ACTION</span>
           <h2 id="confirm-modal-title">Confirm Host Security Action</h2>
         </div>
-        <button id="close-confirm-modal-btn" class="icon-button" aria-label="Close confirmation dialog">×</button>
+        <button id="close-confirm-modal-btn" type="button" class="icon-button" onclick="closeActionConfirmModal()" aria-label="Close confirmation dialog">×</button>
       </div>
 
       <div class="modal-body">
@@ -914,62 +1003,77 @@
           </div>
         </div>
 
-        <!-- Destination Path Override (Restoration only) -->
         <div id="confirm-restore-path-group" class="form-field-group" hidden>
           <label for="confirm-restore-dest-input">Restore Destination Directory / Path (Optional override):</label>
           <input type="text" id="confirm-restore-dest-input" class="form-input monospace" placeholder="Leave empty to restore to original path">
           <span class="field-hint">HIDS will cryptographically re-verify SHA-256 before moving and refuses to overwrite protected Windows directories.</span>
         </div>
 
-        <!-- Reviewer / Operator ID -->
         <div class="form-field-group">
           <label for="confirm-analyst-input">Reviewer / Operator ID <span class="required">*</span></label>
           <input type="text" id="confirm-analyst-input" class="form-input" value="secops_operator" placeholder="e.g. secops_analyst">
         </div>
 
-        <!-- Mandatory Justification -->
         <div class="form-field-group">
           <label for="confirm-justification-input">Documented Operational Justification &amp; Ticket <span class="required">*</span></label>
           <textarea id="confirm-justification-input" class="form-textarea" rows="3" placeholder="Document specific operational justification, incident ticket #, and approval rationale (minimum 5 characters)..."></textarea>
           <span class="field-hint">Recorded immutably in the tamper-evident audit ledger and system event database.</span>
         </div>
 
-        <!-- Mandatory Explicit Confirmation Checkbox -->
         <div class="confirm-checkbox-box">
           <label class="checkbox-container">
             <input type="checkbox" id="confirm-explicit-checkbox">
-            <span class="checkbox-label-text">I acknowledge this action affects host containment state and require immediate execution.</span>
+            <span class="checkbox-label-text">I acknowledge this action affects host containment state and authorize immediate execution.</span>
           </label>
         </div>
 
-        <!-- Modal Error Display Banner -->
         <div id="confirm-error-banner" class="confirm-error-banner" hidden>
-          <span class="error-icon" aria-hidden="true">⚠️</span>
           <span id="confirm-error-text">Action execution failed</span>
         </div>
       </div>
 
       <div class="modal-footer">
-        <button id="confirm-cancel-btn" class="btn-secondary">Cancel</button>
-        <button id="confirm-submit-btn" class="btn-danger-magenta" disabled>
+        <button id="confirm-cancel-btn" type="button" class="btn-secondary" onclick="closeActionConfirmModal()">Cancel</button>
+        <button id="confirm-submit-btn" type="button" class="btn-danger-magenta" disabled>
           Confirm &amp; Execute Action
         </button>
       </div>
     </div>
 
-    <!-- Phase 5: Operational Readiness & Deployment State Modal -->
-    <div id="readiness-backdrop" class="modal-backdrop" hidden></div>
+    <!-- Clear Active Alerts Confirmation Modal -->
+    <div id="clear-confirm-backdrop" class="modal-backdrop" hidden></div>
+    <div id="clear-confirm-modal" class="action-modal clear-modal" role="dialog" aria-modal="true" aria-labelledby="clear-modal-title" hidden>
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="action-badge badge-warning">SESSION VIEW ACTION</span>
+          <h2 id="clear-modal-title">Clear Active Dashboard Alerts?</h2>
+        </div>
+        <button id="close-clear-modal-btn" type="button" class="icon-button" aria-label="Close clear alerts dialog">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-effect-text">
+          This clears only the active dashboard alert feed on Home for your current session.
+          <strong>Permanent event records in System Logs (SQLite) and the tamper-evident HMAC Audit Ledger are preserved and never deleted.</strong>
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button id="clear-cancel-btn" type="button" class="btn-secondary">Cancel</button>
+        <button id="clear-confirm-btn" type="button" class="btn-primary-magenta">Clear Active Alerts</button>
+      </div>
+    </div>
+
+    <!-- Operational Readiness Modal (Concise Status at Top, Implementation Details Collapsible) -->
+    <div id="readiness-backdrop" class="modal-backdrop" onclick="closeReadinessModal()" hidden></div>
     <div id="readiness-modal" class="action-modal readiness-modal" role="dialog" aria-modal="true" aria-labelledby="readiness-modal-title" hidden>
       <div class="modal-header">
         <div class="modal-title-row">
-          <span id="readiness-modal-badge" class="action-badge badge-warning">DEPLOYMENT READINESS</span>
-          <h2 id="readiness-modal-title">Operational Readiness &amp; Diagnostics</h2>
+          <span id="readiness-modal-badge" class="action-badge badge-warning">SYSTEM STATUS</span>
+          <h2 id="readiness-modal-title">Operational Readiness</h2>
         </div>
-        <button id="close-readiness-modal-btn" class="icon-button" aria-label="Close readiness dialog">×</button>
+        <button id="close-readiness-modal-btn" type="button" class="icon-button" onclick="closeReadinessModal()" aria-label="Close readiness dialog">×</button>
       </div>
 
       <div class="modal-body">
-        <!-- Readiness Verdict Banner -->
         <div class="readiness-verdict-box">
           <div class="verdict-header-row">
             <span class="verdict-label-title">Current Host Deployment State:</span>
@@ -978,86 +1082,81 @@
           <p id="readiness-verdict-desc" class="muted small">Assessing host privileges, telemetry channels, ML model baselines, and cryptographic protections.</p>
         </div>
 
-        <!-- Production Blockers List -->
         <div id="readiness-blockers-container" class="readiness-blockers-box" hidden>
-          <h4>⚠️ Identified Production Blockers &amp; Limitations</h4>
-          <p class="muted small">The following capabilities are missing or degraded. HIDS cannot claim production readiness until these items are addressed:</p>
-          <ul id="readiness-blockers-list" class="blockers-list">
-            <!-- Populated dynamically -->
-          </ul>
+          <h4>Identified Prerequisites &amp; Limitations</h4>
+          <ul id="readiness-blockers-list" class="blockers-list"></ul>
         </div>
 
-        <!-- Subsystems Diagnostic Grid -->
-        <div class="subsystems-grid">
-          <!-- Administrator Elevation -->
-          <div class="subsystem-card" id="card-subsystem-elevation">
-            <div class="subsystem-header">
-              <span class="subsystem-name">Administrator Elevation</span>
-              <span id="subsystem-status-elevation" class="health-badge badge-warning">Checking</span>
-            </div>
-            <p id="subsystem-desc-elevation" class="subsystem-desc">Evaluates Windows token elevation and SeDebugPrivilege access.</p>
-          </div>
+        <details id="readiness-health-details" class="system-health-details">
+          <summary class="system-health-summary">System health details</summary>
+          <div class="system-health-body">
+            <div class="subsystems-grid">
+              <div class="subsystem-card" id="card-subsystem-elevation">
+                <div class="subsystem-header">
+                  <span class="subsystem-name">Administrator Elevation</span>
+                  <span id="subsystem-status-elevation" class="health-badge badge-warning">Checking</span>
+                </div>
+                <p id="subsystem-desc-elevation" class="subsystem-desc">Evaluates Windows token elevation and SeDebugPrivilege access.</p>
+              </div>
 
-          <!-- Windows Sysmon Telemetry -->
-          <div class="subsystem-card" id="card-subsystem-telemetry">
-            <div class="subsystem-header">
-              <span class="subsystem-name">Lifecycle Telemetry</span>
-              <span id="subsystem-status-telemetry" class="health-badge badge-warning">Checking</span>
-            </div>
-            <p id="subsystem-desc-telemetry" class="subsystem-desc">Windows Sysmon channel vs process snapshot polling fallback.</p>
-          </div>
+              <div class="subsystem-card" id="card-subsystem-telemetry">
+                <div class="subsystem-header">
+                  <span class="subsystem-name">Lifecycle Telemetry</span>
+                  <span id="subsystem-status-telemetry" class="health-badge badge-warning">Checking</span>
+                </div>
+                <p id="subsystem-desc-telemetry" class="subsystem-desc">Windows Sysmon channel vs process snapshot polling fallback.</p>
+              </div>
 
-          <!-- ML Anomaly Detection -->
-          <div class="subsystem-card" id="card-subsystem-ml">
-            <div class="subsystem-header">
-              <span class="subsystem-name">ML Anomaly Detection</span>
-              <span id="subsystem-status-ml" class="health-badge badge-safe">Checking</span>
-            </div>
-            <p id="subsystem-desc-ml" class="subsystem-desc">Isolation Forest and LSTM sequence anomaly models state.</p>
-          </div>
+              <div class="subsystem-card" id="card-subsystem-ml">
+                <div class="subsystem-header">
+                  <span class="subsystem-name">ML Anomaly Detection</span>
+                  <span id="subsystem-status-ml" class="health-badge badge-safe">Checking</span>
+                </div>
+                <p id="subsystem-desc-ml" class="subsystem-desc">Isolation Forest and LSTM sequence anomaly models state.</p>
+              </div>
 
-          <!-- SQLite Event Database -->
-          <div class="subsystem-card" id="card-subsystem-database">
-            <div class="subsystem-header">
-              <span class="subsystem-name">SQLite Event Database</span>
-              <span id="subsystem-status-database" class="health-badge badge-healthy">Checking</span>
-            </div>
-            <p id="subsystem-desc-database" class="subsystem-desc">WAL journal mode, worker queue, and query performance.</p>
-          </div>
+              <div class="subsystem-card" id="card-subsystem-database">
+                <div class="subsystem-header">
+                  <span class="subsystem-name">SQLite Event Database</span>
+                  <span id="subsystem-status-database" class="health-badge badge-healthy">Checking</span>
+                </div>
+                <p id="subsystem-desc-database" class="subsystem-desc">WAL journal mode, worker queue, and query performance.</p>
+              </div>
 
-          <!-- Tamper-Evident Audit Ledger -->
-          <div class="subsystem-card" id="card-subsystem-audit">
-            <div class="subsystem-header">
-              <span class="subsystem-name">Audit Ledger Integrity</span>
-              <span id="subsystem-status-audit" class="health-badge badge-healthy">Checking</span>
-            </div>
-            <p id="subsystem-desc-audit" class="subsystem-desc">DPAPI encryption, HMAC-SHA256 checkpointing, and fail-closed security.</p>
-          </div>
+              <div class="subsystem-card" id="card-subsystem-audit">
+                <div class="subsystem-header">
+                  <span class="subsystem-name">Audit Ledger Integrity</span>
+                  <span id="subsystem-status-audit" class="health-badge badge-healthy">Checking</span>
+                </div>
+                <p id="subsystem-desc-audit" class="subsystem-desc">DPAPI encryption, HMAC-SHA256 checkpointing, and fail-closed security.</p>
+              </div>
 
-          <!-- Response Policy Safeguards -->
-          <div class="subsystem-card" id="card-subsystem-response">
-            <div class="subsystem-header">
-              <span class="subsystem-name">Response Safeguards</span>
-              <span id="subsystem-status-response" class="health-badge badge-safe">Safe Default</span>
+              <div class="subsystem-card" id="card-subsystem-response">
+                <div class="subsystem-header">
+                  <span class="subsystem-name">Response Safeguards</span>
+                  <span id="subsystem-status-response" class="health-badge badge-safe">Safe Default</span>
+                </div>
+                <p id="subsystem-desc-response" class="subsystem-desc">Termination disabled by default; 13 critical system processes protected.</p>
+              </div>
             </div>
-            <p id="subsystem-desc-response" class="subsystem-desc">Termination disabled by default; 13 critical system processes protected.</p>
-          </div>
-        </div>
 
-        <!-- Honest Capability Notice -->
-        <div class="readiness-disclaimer-box">
-          <span class="notice-icon" aria-hidden="true">ℹ️</span>
-          <span class="notice-text">
-            <strong>Honest Operational Posture:</strong> HIDS identifies known and anomalous threat patterns through signatures, heuristics, and anomaly models, but cannot guarantee prevention or detection of all zero-day exploits. Remediations are human-reviewed advisories.
-          </span>
-        </div>
+            <div class="readiness-disclaimer-box">
+              <span class="notice-text">
+                <strong>Honest Operational Posture:</strong> HIDS identifies known and anomalous threat patterns through signatures, heuristics, and anomaly models, but cannot guarantee prevention or detection of all zero-day exploits. Remediations are human-reviewed advisories.
+              </span>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="modal-footer">
-        <button id="readiness-refresh-btn" class="btn-secondary">🔄 Refresh Diagnostics</button>
-        <button id="readiness-close-btn" class="btn-primary-magenta">Close</button>
+        <button id="readiness-refresh-btn" type="button" class="btn-secondary">Refresh Status</button>
+        <button id="readiness-close-btn" type="button" class="btn-primary-magenta" onclick="closeReadinessModal()">Close</button>
       </div>
     </div>
+
+    <!-- Dismissible On-Screen Risk Alert Notification Stack -->
+    <section id="risk-notifications-region" class="risk-notifications-region" role="region" aria-label="New Risk Alerts" aria-live="assertive"></section>
 
     <!-- Toast Notification Container -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>

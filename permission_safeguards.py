@@ -28,6 +28,33 @@ CRITICAL_SYSTEM_PROCESSES: Set[str] = {
     "fontdrvhost.exe",
 }
 
+# Standardized process termination / action result statuses
+TERMINATION_RESULT_ENUMS: Set[str] = {
+    "terminated",
+    "denied by policy",
+    "process exited",
+    "access denied",
+    "PID changed",
+    "protected process",
+    "timeout",
+    "system error",
+}
+
+
+class RevalidationResult(tuple):
+    """
+    Tuple subclass (valid: bool, process: Optional[psutil.Process], message: str)
+    with a 'status' attribute carrying the standard action result enum.
+    Enables backward-compatible tuple unpacking: valid, proc, msg = result
+    """
+    status: str
+
+    def __new__(cls, valid: bool, proc: Optional[psutil.Process], msg: str, status: str = ""):
+        obj = super().__new__(cls, (valid, proc, msg))
+        obj.status = status
+        return obj
+
+
 # Localhost origins allowed for administrative controls
 ALLOWED_LOCAL_IPS: Set[str] = {"127.0.0.1", "::1", "localhost"}
 
@@ -81,26 +108,29 @@ def revalidate_process_target(
     expected_create_time: Optional[float] = None,
     expected_exe_path: Optional[str] = None,
     tolerance_seconds: float = 2.0,
-) -> Tuple[bool, Optional[psutil.Process], str]:
+) -> RevalidationResult:
     """
     Safely re-validate that a running process exactly matches expected target metadata.
     Protects against PID reuse or target substitution between alert and action.
+    Returns a RevalidationResult tuple (valid, proc, message) with .status enum.
     """
     if expected_name and is_critical_process(expected_name):
-        return False, None, f"Termination refused: '{expected_name}' is a critical system infrastructure process"
+        return RevalidationResult(False, None, f"Termination refused: '{expected_name}' is a critical system infrastructure process", "protected process")
 
     try:
         p = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return False, None, f"Process with PID {pid} no longer exists (terminated before action)"
-    except (psutil.AccessDenied, psutil.Error) as exc:
-        return False, None, f"Access denied inspecting process PID {pid}: {exc}"
+        return RevalidationResult(False, None, f"Process with PID {pid} no longer exists (terminated before action)", "process exited")
+    except psutil.AccessDenied as exc:
+        return RevalidationResult(False, None, f"Access denied inspecting process PID {pid}: {exc}", "access denied")
+    except (psutil.Error, OSError) as exc:
+        return RevalidationResult(False, None, f"System error inspecting process PID {pid}: {exc}", "system error")
 
     # Verify process name against critical processes
     try:
         p_name = p.name()
         if is_critical_process(p_name):
-            return False, None, f"Termination refused: '{p_name}' is a critical system infrastructure process"
+            return RevalidationResult(False, None, f"Termination refused: '{p_name}' is a critical system infrastructure process", "protected process")
     except Exception:
         pass
 
@@ -109,38 +139,38 @@ def revalidate_process_target(
         try:
             actual_create_time = p.create_time()
             if abs(actual_create_time - float(expected_create_time)) > tolerance_seconds:
-                return False, None, (
+                return RevalidationResult(False, None, (
                     f"PID reuse detected: PID {pid} start time ({actual_create_time:.2f}) "
                     f"does not match expected target ({float(expected_create_time):.2f})"
-                )
+                ), "PID changed")
         except Exception as exc:
-            return False, None, f"Could not verify process start time for PID {pid}: {exc}"
+            return RevalidationResult(False, None, f"Could not verify process start time for PID {pid}: {exc}", "PID changed")
 
     # 2. Check process name if provided
     if expected_name and expected_name.strip():
         try:
             actual_name = p.name().lower()
             if actual_name != expected_name.strip().lower():
-                return False, None, (
+                return RevalidationResult(False, None, (
                     f"Target process changed: PID {pid} is now '{actual_name}', "
                     f"expected '{expected_name}'"
-                )
+                ), "PID changed")
         except Exception as exc:
-            return False, None, f"Could not verify process name for PID {pid}: {exc}"
+            return RevalidationResult(False, None, f"Could not verify process name for PID {pid}: {exc}", "PID changed")
 
     # 3. Check executable path if provided
     if expected_exe_path and expected_exe_path.strip():
         try:
             actual_exe = (p.exe() or "").lower()
             if actual_exe and os.path.normpath(actual_exe) != os.path.normpath(expected_exe_path.strip().lower()):
-                return False, None, (
+                return RevalidationResult(False, None, (
                     f"Target executable changed: PID {pid} is '{actual_exe}', "
                     f"expected '{expected_exe_path}'"
-                )
+                ), "PID changed")
         except (psutil.AccessDenied, psutil.Error):
             pass
 
-    return True, p, "Process revalidated successfully"
+    return RevalidationResult(True, p, "Process revalidated successfully", "revalidated")
 
 
 def validate_action_request(data: Any) -> Tuple[bool, str]:

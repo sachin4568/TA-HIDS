@@ -139,8 +139,12 @@ class LogDatabaseManager:
         self._lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue(maxsize=10000)
         self._stop_event = threading.Event()
+        self._flush_requested = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._is_closed = False
+        self._batch_in_flight = False
+        self.write_failure_count: int = 0
+        self.last_write_error: Optional[str] = None
 
         # Apply schema migrations on startup
         self._run_migrations()
@@ -228,6 +232,36 @@ class LogDatabaseManager:
                             (1, get_utc_iso_timestamp(), "Initial system_events schema with WAL and query indexes"),
                         )
                         logger.info("Schema migration v1 applied successfully.")
+
+                    # Migration 2: Provenance, sha256, model version, action_result, and acknowledgement
+                    if current_version < 2:
+                        logger.info("Applying SQLite schema migration v2 (provenance, action_result, acknowledgement)...")
+                        cur = conn.execute("PRAGMA table_info(system_events);")
+                        existing_cols = {col[1] for col in cur.fetchall()}
+
+                        cols_to_add = [
+                            ("detection_methods", "TEXT"),
+                            ("rule_or_model_version", "TEXT"),
+                            ("confidence", "REAL DEFAULT 0.8"),
+                            ("sha256", "TEXT"),
+                            ("action_result", "TEXT"),
+                            ("acknowledged", "INTEGER DEFAULT 0"),
+                            ("acknowledged_at", "TEXT"),
+                            ("acknowledged_by", "TEXT"),
+                        ]
+                        for col_name, col_type in cols_to_add:
+                            if col_name not in existing_cols:
+                                conn.execute(f"ALTER TABLE system_events ADD COLUMN {col_name} {col_type};")
+
+                        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_sha256 ON system_events (sha256);")
+                        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_methods ON system_events (detection_methods);")
+                        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ack ON system_events (acknowledged);")
+
+                        conn.execute(
+                            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?);",
+                            (2, get_utc_iso_timestamp(), "Added detection_methods, rule_or_model_version, sha256, action_result, acknowledgement"),
+                        )
+                        logger.info("Schema migration v2 applied successfully.")
             finally:
                 conn.close()
 
@@ -263,28 +297,41 @@ class LogDatabaseManager:
         batch: List[Dict[str, Any]] = []
         last_flush = time.time()
 
-        while not self._stop_event.is_set() or not self._queue.empty():
+        while not self._stop_event.is_set() or not self._queue.empty() or batch:
             try:
-                # Wait up to 250ms for items
-                item = self._queue.get(timeout=0.25)
+                # Wait briefly so explicit flush requests react promptly
+                item = self._queue.get(timeout=0.05)
+                self._batch_in_flight = True
                 batch.append(item)
                 self._queue.task_done()
             except queue.Empty:
                 pass
 
             now = time.time()
-            if batch and (len(batch) >= 50 or (now - last_flush) >= 0.5 or self._stop_event.is_set()):
-                self._write_batch(batch)
-                batch = []
-                last_flush = now
+            flush_now = bool(getattr(self, "_flush_requested", None) and self._flush_requested.is_set() and self._queue.empty())
+            if batch and (len(batch) >= 50 or (now - last_flush) >= 0.5 or flush_now or self._stop_event.is_set()):
+                self._batch_in_flight = True
+                try:
+                    self._write_batch(batch)
+                finally:
+                    batch = []
+                    last_flush = now
+                    if self._queue.empty():
+                        self._batch_in_flight = False
+            elif not batch and self._queue.empty():
+                self._batch_in_flight = False
 
         if batch:
-            self._write_batch(batch)
+            self._batch_in_flight = True
+            try:
+                self._write_batch(batch)
+            finally:
+                self._batch_in_flight = False
 
-    def _write_batch(self, batch: List[Dict[str, Any]]):
+    def _write_batch(self, batch: List[Dict[str, Any]]) -> bool:
         """Insert a batch of event records into SQLite idempotently."""
         if not batch:
-            return
+            return True
         conn = None
         try:
             conn = self._get_connection()
@@ -299,11 +346,17 @@ class LogDatabaseManager:
                         event_id, timestamp_utc, timestamp_epoch, event_type, source,
                         severity, message, resource_target, process_name, pid,
                         file_path, risk_score, response_status, ledger_seq, ledger_hash,
-                        ledger_verified, evidence_json, data_availability_json, metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        ledger_verified, evidence_json, data_availability_json, metadata_json,
+                        detection_methods, rule_or_model_version, confidence, sha256, action_result,
+                        acknowledged, acknowledged_at, acknowledged_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, rows_to_insert)
+            return True
         except Exception as exc:
+            self.write_failure_count += 1
+            self.last_write_error = str(exc)
             logger.error("Error writing batch of %d events to SQLite: %s", len(batch), exc)
+            return False
         finally:
             if conn:
                 conn.close()
@@ -320,11 +373,15 @@ class LogDatabaseManager:
                         event_id, timestamp_utc, timestamp_epoch, event_type, source,
                         severity, message, resource_target, process_name, pid,
                         file_path, risk_score, response_status, ledger_seq, ledger_hash,
-                        ledger_verified, evidence_json, data_availability_json, metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        ledger_verified, evidence_json, data_availability_json, metadata_json,
+                        detection_methods, rule_or_model_version, confidence, sha256, action_result,
+                        acknowledged, acknowledged_at, acknowledged_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, row)
             return True
         except Exception as exc:
+            self.write_failure_count += 1
+            self.last_write_error = str(exc)
             logger.error("Failed to write immediate event %s: %s", event_data.get("event_id"), exc)
             return False
         finally:
@@ -354,7 +411,7 @@ class LogDatabaseManager:
         resource_target = str(item.get("resource_target") or item.get("process_name") or item.get("file_path") or "")
         process_name = str(item.get("process_name") or "")
         pid = item.get("pid")
-        file_path = str(item.get("file_path") or "")
+        file_path = str(item.get("file_path") or item.get("process_path") or "")
         risk_score = int(item.get("risk_score", 0) or 0)
         response_status = str(item.get("response_status") or "detected_only")
 
@@ -371,6 +428,37 @@ class LogDatabaseManager:
 
         metadata = item.get("metadata") or item.get("metadata_json")
         metadata_json = json.dumps(metadata) if isinstance(metadata, dict) else (str(metadata) if metadata else "{}")
+
+        # Provenance and V2 fields
+        det_methods = item.get("detection_methods") or []
+        if isinstance(det_methods, list):
+            detection_methods = json.dumps(det_methods)
+        elif isinstance(det_methods, str):
+            detection_methods = det_methods
+        else:
+            detection_methods = json.dumps([source])
+
+        rule_or_model_version = str(
+            item.get("rule_or_model_version")
+            or item.get("rule_or_detector_version")
+            or (item.get("metadata") or {}).get("rule_or_detector_version")
+            or "unknown"
+        )
+        try:
+            confidence = float(item.get("confidence", 0.8) or 0.8)
+        except (ValueError, TypeError):
+            confidence = 0.8
+
+        sha256 = item.get("sha256")
+        if not sha256 and isinstance(evidence, dict):
+            sha256 = evidence.get("sha256") or evidence.get("file_hash")
+        sha256 = str(sha256) if sha256 else None
+
+        action_result = str(item.get("action_result") or item.get("action_taken") or response_status)
+
+        acknowledged = 1 if item.get("acknowledged") else 0
+        acknowledged_at = item.get("acknowledged_at")
+        acknowledged_by = item.get("acknowledged_by")
 
         return (
             event_id,
@@ -392,6 +480,14 @@ class LogDatabaseManager:
             evidence_json,
             data_avail_json,
             metadata_json,
+            detection_methods,
+            rule_or_model_version,
+            confidence,
+            sha256,
+            action_result,
+            acknowledged,
+            acknowledged_at,
+            acknowledged_by,
         )
 
     # -------------------------------------------------------------------------
@@ -474,7 +570,9 @@ class LogDatabaseManager:
                     event_id, timestamp_utc, timestamp_epoch, event_type, source,
                     severity, message, resource_target, process_name, pid,
                     file_path, risk_score, response_status, ledger_seq, ledger_hash,
-                    ledger_verified, evidence_json, data_availability_json, metadata_json
+                    ledger_verified, evidence_json, data_availability_json, metadata_json,
+                    detection_methods, rule_or_model_version, confidence, sha256, action_result,
+                    acknowledged, acknowledged_at, acknowledged_by
                 FROM system_events
                 WHERE {where_sql}
                 ORDER BY timestamp_epoch DESC
@@ -513,7 +611,9 @@ class LogDatabaseManager:
                     event_id, timestamp_utc, timestamp_epoch, event_type, source,
                     severity, message, resource_target, process_name, pid,
                     file_path, risk_score, response_status, ledger_seq, ledger_hash,
-                    ledger_verified, evidence_json, data_availability_json, metadata_json
+                    ledger_verified, evidence_json, data_availability_json, metadata_json,
+                    detection_methods, rule_or_model_version, confidence, sha256, action_result,
+                    acknowledged, acknowledged_at, acknowledged_by
                 FROM system_events
                 WHERE event_id = ?
                 LIMIT 1;
@@ -528,11 +628,370 @@ class LogDatabaseManager:
     def _row_to_event_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         """Convert a database row into a clean dictionary with parsed JSON."""
         d = dict(row)
+        d["finding_id"] = d.get("event_id")
+        d["timestamp"] = d.get("timestamp_utc")
         d["evidence"] = safe_parse_json(d.pop("evidence_json", None))
         d["data_availability"] = safe_parse_json(d.pop("data_availability_json", None))
         d["metadata"] = safe_parse_json(d.pop("metadata_json", None))
         d["ledger_verified"] = bool(d.get("ledger_verified", 0))
+
+        # Provenance decoding
+        raw_methods = d.get("detection_methods")
+        if raw_methods:
+            try:
+                parsed = json.loads(raw_methods)
+                d["detection_methods"] = parsed if isinstance(parsed, list) else [str(parsed)]
+            except Exception:
+                d["detection_methods"] = [m.strip() for m in str(raw_methods).split(",") if m.strip()]
+        else:
+            d["detection_methods"] = [d.get("source") or "unknown"]
+        if d.get("source") == "correlated" or "correlated" in d["detection_methods"] or len(d["detection_methods"]) > 1:
+            d["detection_source"] = "correlated"
+        else:
+            d["detection_source"] = d["detection_methods"][0] if d["detection_methods"] else (d.get("source") or "unknown")
+        d["rule_or_detector_version"] = d.get("rule_or_model_version") or "unknown"
+        d["finding_id"] = d.get("event_id")
+        d["timestamp"] = d.get("timestamp_utc")
+        d["process_path"] = d.get("file_path") or ""
+
+        # Fallback SHA-256
+        if not d.get("sha256") and isinstance(d["evidence"], dict):
+            d["sha256"] = d["evidence"].get("sha256") or d["evidence"].get("file_hash")
+
+        # Action result fallback
+        if not d.get("action_result"):
+            d["action_result"] = d.get("response_status", "detected_only")
+
+        # Acknowledgement decoding
+        d["acknowledged"] = bool(d.get("acknowledged", 0))
+
         return d
+
+    def get_recent_alerts(
+        self,
+        cursor: Optional[str] = None,
+        created_after: Optional[str] = None,
+        limit: int = 50,
+        unacknowledged_only: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Retrieve recent alert events for frontend polling or notifications.
+        Supports created_after (ISO UTC timestamp) or cursor (composite 'epoch|event_id',
+        ISO UTC timestamp, or epoch float).
+        Guarantees stable IDs and cursor tracking so repeated polling does not return
+        already-seen alerts as new.
+        """
+        limit = min(max(1, int(limit)), 200)
+        conn = self._get_connection()
+        try:
+            where_clauses = ["event_type = 'finding'"]
+            params: List[Any] = []
+
+            filter_time = created_after or (str(cursor) if cursor is not None else None)
+            if filter_time:
+                if "|" in filter_time:
+                    epoch_part, id_part = filter_time.split("|", 1)
+                    cursor_epoch = self._parse_to_epoch(epoch_part)
+                    if cursor_epoch is not None:
+                        where_clauses.append("(timestamp_epoch > ? OR (timestamp_epoch = ? AND event_id > ?))")
+                        params.extend([cursor_epoch, cursor_epoch, id_part])
+                else:
+                    filter_epoch = self._parse_to_epoch(filter_time)
+                    if filter_epoch is not None:
+                        where_clauses.append("timestamp_epoch > ?")
+                        params.append(filter_epoch)
+                    else:
+                        where_clauses.append("timestamp_utc > ?")
+                        params.append(str(filter_time))
+
+            if unacknowledged_only:
+                where_clauses.append("(acknowledged IS NULL OR acknowledged = 0)")
+
+            where_sql = " AND ".join(where_clauses)
+            cur = conn.execute(f"""
+                SELECT
+                    event_id, timestamp_utc, timestamp_epoch, event_type, source,
+                    severity, message, resource_target, process_name, pid,
+                    file_path, risk_score, response_status, ledger_seq, ledger_hash,
+                    ledger_verified, evidence_json, data_availability_json, metadata_json,
+                    detection_methods, rule_or_model_version, confidence, sha256, action_result,
+                    acknowledged, acknowledged_at, acknowledged_by
+                FROM system_events
+                WHERE {where_sql}
+                ORDER BY timestamp_epoch DESC, event_id DESC
+                LIMIT ?;
+            """, params + [limit])
+            rows = cur.fetchall()
+            alerts = [self._row_to_event_dict(row) for row in rows]
+
+            if alerts:
+                top = alerts[0]
+                next_cursor = f"{repr(float(top['timestamp_epoch']))}|{top['event_id']}"
+            else:
+                next_cursor = filter_time
+
+            return {
+                "success": True,
+                "alerts": alerts,
+                "count": len(alerts),
+                "cursor": next_cursor,
+                "next_cursor": next_cursor,
+            }
+        finally:
+            conn.close()
+
+    def get_hourly_counts(self, hours: int = 24) -> Dict[str, Any]:
+        """
+        Calculate alert event counts grouped by hour for the past N hours from database records.
+        Returns a complete 24-bucket timeline with severity breakdowns.
+        """
+        hours = max(1, min(int(hours), 168))  # 1 hour to 7 days
+        now_epoch = time.time()
+        start_epoch = now_epoch - (hours * 3600)
+
+        conn = self._get_connection()
+        try:
+            # Query findings in range using timestamp_epoch so any ISO format variant buckets accurately
+            cur = conn.execute("""
+                SELECT
+                    strftime('%Y-%m-%dT%H:00:00Z', datetime(timestamp_epoch, 'unixepoch')) as hour_bucket,
+                    severity,
+                    COUNT(*) as count
+                FROM system_events
+                WHERE timestamp_epoch >= ? AND event_type = 'finding'
+                GROUP BY hour_bucket, severity
+                ORDER BY hour_bucket ASC;
+            """, (start_epoch,))
+            rows = cur.fetchall()
+
+            # Aggregate by hour bucket
+            aggregated: Dict[str, Dict[str, Any]] = {}
+            total_count = 0
+            for r in rows:
+                h_bucket = r[0]
+                sev = str(r[1]).capitalize() if r[1] else "Informational"
+                cnt = int(r[2])
+                total_count += cnt
+
+                if h_bucket not in aggregated:
+                    aggregated[h_bucket] = {
+                        "hour_start": h_bucket,
+                        "count": 0,
+                        "severities": {s: 0 for s in VALID_SEVERITIES},
+                    }
+                aggregated[h_bucket]["count"] += cnt
+                if sev in aggregated[h_bucket]["severities"]:
+                    aggregated[h_bucket]["severities"][sev] += cnt
+
+            # Fill missing hours across the entire window (exact `hours` buckets ending at current UTC hour)
+            timeline: List[Dict[str, Any]] = []
+            end_hour_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+            start_hour_dt = datetime.fromtimestamp(end_hour_dt.timestamp() - ((hours - 1) * 3600), tz=timezone.utc)
+
+            curr = start_hour_dt
+            while curr <= end_hour_dt:
+                bucket_key = curr.strftime("%Y-%m-%dT%H:00:00Z")
+                if bucket_key in aggregated:
+                    timeline.append(aggregated[bucket_key])
+                else:
+                    timeline.append({
+                        "hour_start": bucket_key,
+                        "count": 0,
+                        "severities": {s: 0 for s in VALID_SEVERITIES},
+                    })
+                curr = datetime.fromtimestamp(curr.timestamp() + 3600, tz=timezone.utc)
+
+            return {
+                "success": True,
+                "hours_queried": hours,
+                "total_alerts": total_count,
+                "hourly_timeline": timeline,
+            }
+        finally:
+            conn.close()
+
+    def get_home_overview(
+        self,
+        hours: int = 24,
+        start_time: Optional[Union[str, float]] = None,
+        end_time: Optional[Union[str, float]] = None,
+        severity: Optional[str] = None,
+        detection_source: Optional[str] = None,
+        search_text: Optional[str] = None,
+        sort_by: str = "time",
+        sort_dir: str = "desc",
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        cleared_after_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Provide durable database-backed overview totals, 24h hourly timeline counts,
+        and filtered/sorted/paginated alert rows for the Home dashboard.
+        """
+        page = max(1, int(page))
+        page_size = min(max(1, int(page_size)), MAX_PAGE_SIZE)
+        offset = (page - 1) * page_size
+
+        hourly_res = self.get_hourly_counts(hours=hours)
+
+        conn = self._get_connection()
+        try:
+            # 1. Durable database totals across all persisted findings
+            cur = conn.execute("""
+                SELECT
+                    COUNT(*) AS total_alerts,
+                    SUM(CASE WHEN severity IN ('Critical', 'High') OR risk_score >= 60 THEN 1 ELSE 0 END) AS high_critical_count,
+                    SUM(CASE WHEN severity = 'Critical' THEN 1 ELSE 0 END) AS critical_count,
+                    SUM(CASE WHEN severity = 'High' THEN 1 ELSE 0 END) AS high_count,
+                    SUM(CASE WHEN severity = 'Medium' THEN 1 ELSE 0 END) AS medium_count,
+                    SUM(CASE WHEN severity = 'Low' THEN 1 ELSE 0 END) AS low_count,
+                    SUM(CASE WHEN severity = 'Informational' THEN 1 ELSE 0 END) AS informational_count,
+                    SUM(CASE WHEN acknowledged IS NULL OR acknowledged = 0 THEN 1 ELSE 0 END) AS unacknowledged_count
+                FROM system_events
+                WHERE event_type = 'finding';
+            """)
+            row = cur.fetchone()
+            totals = {
+                "total_alerts": int(row["total_alerts"] or 0),
+                "high_critical_count": int(row["high_critical_count"] or 0),
+                "critical_count": int(row["critical_count"] or 0),
+                "high_count": int(row["high_count"] or 0),
+                "medium_count": int(row["medium_count"] or 0),
+                "low_count": int(row["low_count"] or 0),
+                "informational_count": int(row["informational_count"] or 0),
+                "unacknowledged_count": int(row["unacknowledged_count"] or 0),
+            }
+
+            # 2. Filtered, sorted, paginated alerts query
+            where_clauses = ["event_type = 'finding'"]
+            params: List[Any] = []
+
+            if cleared_after_epoch is not None:
+                where_clauses.append("timestamp_epoch > ?")
+                params.append(float(cleared_after_epoch))
+
+            if start_time is not None:
+                start_epoch = self._parse_to_epoch(start_time)
+                if start_epoch is not None:
+                    where_clauses.append("timestamp_epoch >= ?")
+                    params.append(start_epoch)
+
+            if end_time is not None:
+                end_epoch = self._parse_to_epoch(end_time)
+                if end_epoch is not None:
+                    where_clauses.append("timestamp_epoch <= ?")
+                    params.append(end_epoch)
+
+            if severity and severity.strip().capitalize() in VALID_SEVERITIES:
+                where_clauses.append("severity = ?")
+                params.append(severity.strip().capitalize())
+
+            if detection_source and detection_source.strip():
+                det = detection_source.strip().lower()
+                if det == "yara":
+                    where_clauses.append("(detection_methods LIKE '%\"yara\"%' OR rule_or_model_version LIKE 'yara:%' OR evidence_json LIKE '%\"matched_yara_rules\": [\"%')")
+                elif det == "hash_ioc":
+                    where_clauses.append("(detection_methods LIKE '%\"hash_ioc\"%' OR rule_or_model_version LIKE 'ioc:%' OR evidence_json LIKE '%\"hash_ioc\": {%')")
+                elif det == "isolation_forest":
+                    where_clauses.append("(detection_methods LIKE '%\"isolation_forest\"%' OR rule_or_model_version LIKE '%isolation_forest%' OR evidence_json LIKE '%\"isolation_forest\"%')")
+                elif det == "lstm":
+                    where_clauses.append("(detection_methods LIKE '%\"lstm\"%' OR rule_or_model_version LIKE '%lstm%' OR evidence_json LIKE '%\"lstm_sequence\"%')")
+                elif det == "integrity":
+                    where_clauses.append("(source = 'integrity' OR detection_methods LIKE '%\"integrity\"%')")
+                elif det == "correlated":
+                    where_clauses.append("(source = 'correlated' OR detection_methods LIKE '%\"correlated\"%')")
+                elif det == "heuristic":
+                    where_clauses.append("(source IN ('behavior', 'process', 'file', 'registry') AND COALESCE(rule_or_model_version, '') NOT LIKE 'yara:%' AND COALESCE(rule_or_model_version, '') NOT LIKE 'ioc:%')")
+                elif det in VALID_SOURCES:
+                    where_clauses.append("source = ?")
+                    params.append(det)
+
+            if search_text and search_text.strip():
+                raw_term = search_text.strip()
+                like_pattern = f"%{raw_term}%"
+                where_clauses.append(
+                    "(message LIKE ? OR resource_target LIKE ? OR process_name LIKE ? OR file_path LIKE ? OR event_id = ? OR CAST(pid AS TEXT) LIKE ? OR COALESCE(rule_or_model_version, '') LIKE ? OR COALESCE(sha256, '') LIKE ?)"
+                )
+                params.extend([like_pattern, like_pattern, like_pattern, like_pattern, raw_term, like_pattern, like_pattern, like_pattern])
+
+            where_sql = " AND ".join(where_clauses)
+
+            count_cur = conn.execute(f"SELECT COUNT(*) FROM system_events WHERE {where_sql};", params)
+            filtered_total = int(count_cur.fetchone()[0] or 0)
+
+            sort_col_map = {
+                "time": "timestamp_epoch",
+                "risk_score": "risk_score",
+                "severity": "CASE severity WHEN 'Critical' THEN 5 WHEN 'High' THEN 4 WHEN 'Medium' THEN 3 WHEN 'Low' THEN 2 ELSE 1 END",
+                "source": "source",
+            }
+            order_expr = sort_col_map.get(str(sort_by).lower(), "timestamp_epoch")
+            direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
+
+            rows_cur = conn.execute(f"""
+                SELECT
+                    event_id, timestamp_utc, timestamp_epoch, event_type, source,
+                    severity, message, resource_target, process_name, pid,
+                    file_path, risk_score, response_status, ledger_seq, ledger_hash,
+                    ledger_verified, evidence_json, data_availability_json, metadata_json,
+                    detection_methods, rule_or_model_version, confidence, sha256, action_result,
+                    acknowledged, acknowledged_at, acknowledged_by
+                FROM system_events
+                WHERE {where_sql}
+                ORDER BY {order_expr} {direction}, timestamp_epoch DESC, event_id DESC
+                LIMIT ? OFFSET ?;
+            """, params + [page_size, offset])
+            alerts = [self._row_to_event_dict(r) for r in rows_cur.fetchall()]
+            total_pages = max(1, (filtered_total + page_size - 1) // page_size) if filtered_total > 0 else 1
+
+            return {
+                "success": True,
+                "totals": totals,
+                "hourly_timeline": hourly_res.get("hourly_timeline", []),
+                "hours_queried": hourly_res.get("hours_queried", hours),
+                "alerts": alerts,
+                "pagination": {
+                    "total_count": filtered_total,
+                    "page": page,
+                    "page_size": page_size,
+                    "total_pages": total_pages,
+                    "has_prev": page > 1,
+                    "has_next": page < total_pages,
+                },
+            }
+        finally:
+            conn.close()
+
+    def acknowledge_alert(
+        self,
+        event_id: str,
+        acknowledged_by: str,
+        justification: Optional[str] = None,
+    ) -> bool:
+        """
+        Record acknowledgement/read status for an alert event in SQLite.
+        Returns True if the event was found and updated.
+        """
+        if not event_id:
+            return False
+
+        ack_at = get_utc_iso_timestamp()
+        conn = self._get_connection()
+        try:
+            with conn:
+                cur = conn.execute("""
+                    UPDATE system_events
+                    SET acknowledged = 1,
+                        acknowledged_at = ?,
+                        acknowledged_by = ?
+                    WHERE event_id = ?;
+                """, (ack_at, str(acknowledged_by), str(event_id)))
+                return cur.rowcount > 0
+        except Exception as exc:
+            logger.error("Failed to acknowledge alert %s: %s", event_id, exc)
+            return False
+        finally:
+            conn.close()
 
     def _parse_to_epoch(self, val: Union[str, float, int]) -> Optional[float]:
         """Parse string or number to epoch timestamp."""
@@ -664,10 +1123,16 @@ class LogDatabaseManager:
     # -------------------------------------------------------------------------
 
     def flush(self, timeout: float = 5.0):
-        """Block until the queue is completely drained."""
+        """Block until the queue and any in-flight batch are completely drained."""
+        if not hasattr(self, "_flush_requested"):
+            self._flush_requested = threading.Event()
+        self._flush_requested.set()
         end_time = time.time() + timeout
-        while not self._queue.empty() and time.time() < end_time:
-            time.sleep(0.05)
+        try:
+            while (not self._queue.empty() or self._batch_in_flight) and time.time() < end_time:
+                time.sleep(0.01)
+        finally:
+            self._flush_requested.clear()
 
     def close(self):
         """Stop worker and flush remaining writes."""
@@ -695,11 +1160,13 @@ class LogDatabaseManager:
                 "file_size_bytes": file_size,
                 "queue_pending": self._queue.qsize(),
                 "is_wal_active": True,
+                "write_failure_count": self.write_failure_count,
+                "last_write_error": self.last_write_error,
             }
         finally:
             conn.close()
 
-    def sync_from_audit_ledger(self, ledger_path: str) -> int:
+    def sync_from_audit_ledger(self, ledger_path: str, ledger_verified: bool = True) -> int:
         """
         Backfill or sync events from an existing audit_ledger.jsonl into SQLite.
         Uses INSERT OR IGNORE so existing records are preserved without duplicates.
@@ -710,6 +1177,7 @@ class LogDatabaseManager:
 
         synced_count = 0
         batch = []
+        verified_flag = 1 if ledger_verified else 0
         try:
             with open(ledger_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -737,14 +1205,22 @@ class LogDatabaseManager:
                                 "resource_target": payload.get("process_name") or payload.get("process_path") or payload.get("host") or "",
                                 "process_name": payload.get("process_name") or "",
                                 "pid": payload.get("pid"),
-                                "file_path": payload.get("process_path") or payload.get("evidence", {}).get("file_path") or "",
+                                "file_path": payload.get("process_path") or payload.get("file_path") or payload.get("evidence", {}).get("file_path") or "",
                                 "risk_score": payload.get("risk_score", 50),
                                 "response_status": payload.get("response_status") or "detected_only",
                                 "ledger_seq": seq,
                                 "ledger_hash": rec_hash,
-                                "ledger_verified": 1,
+                                "ledger_verified": verified_flag,
                                 "evidence": payload.get("evidence", {}),
                                 "data_availability": payload.get("data_availability", {}),
+                                "detection_methods": payload.get("detection_methods"),
+                                "rule_or_model_version": payload.get("rule_or_model_version") or payload.get("rule_or_detector_version"),
+                                "confidence": payload.get("confidence", 0.8),
+                                "sha256": payload.get("sha256") or (payload.get("evidence") or {}).get("sha256"),
+                                "action_result": payload.get("action_result") or payload.get("action_taken"),
+                                "acknowledged": payload.get("acknowledged", False),
+                                "acknowledged_at": payload.get("acknowledged_at"),
+                                "acknowledged_by": payload.get("acknowledged_by"),
                             }
                             batch.append(event_data)
                         else:
@@ -760,7 +1236,7 @@ class LogDatabaseManager:
                                 "resource_target": "audit_ledger",
                                 "ledger_seq": seq,
                                 "ledger_hash": rec_hash,
-                                "ledger_verified": 1,
+                                "ledger_verified": verified_flag,
                                 "evidence": payload,
                             }
                             batch.append(event_data)

@@ -205,29 +205,13 @@ class TestUIPhase2ApiAndTemplates(unittest.TestCase):
         self.assertGreater(len(data["steps"]), 0)
 
     def test_template_contains_sensor_diagnostics_and_fix_drawer(self):
-        """Index template contains sensor diagnostics grid and Fix System guidance drawer."""
+        """Index template contains timeline chart and Fix System guidance drawer."""
         res = self.client.get('/')
         html = res.data.decode('utf-8')
 
-        # Sensor diagnostics elements
-        self.assertIn('sensor-diagnostics-panel', html)
-        self.assertIn('id="sensor-overall-badge"', html)
-        self.assertIn('id="sensor-grid"', html)
-        self.assertIn('id="sensor-pill-filesystem"', html)
-        self.assertIn('id="sensor-pill-processes"', html)
-        self.assertIn('id="sensor-pill-registry"', html)
-        self.assertIn('id="sensor-pill-network"', html)
-        self.assertIn('id="sensor-pill-signatures"', html)
-        self.assertIn('id="sensor-pill-integrity"', html)
-        self.assertIn('id="sensor-pill-periodic_scans"', html)
-
         # Analytics charts & empty states
-        self.assertIn('id="risk-chart"', html)
-        self.assertIn('id="risk-empty-state"', html)
         self.assertIn('id="timeline-chart"', html)
         self.assertIn('id="timeline-empty-state"', html)
-        self.assertIn('id="category-bars-container"', html)
-        self.assertIn('id="category-empty-state"', html)
 
         # Fix System Drawer & Actions
         self.assertIn('id="fix-system-drawer"', html)
@@ -240,7 +224,7 @@ class TestUIPhase2ApiAndTemplates(unittest.TestCase):
         self.assertIn('id="detail-fix-system-btn"', html)
 
     def test_static_js_contains_fix_system_and_charts_logic(self):
-        """JavaScript contains Fix System drawer handlers, copy logic, and category charts."""
+        """JavaScript contains Quick Fix drawer handlers, copy logic, durable overview, and timeline rendering."""
         js_path = os.path.join('static', 'script.js')
         with open(js_path, 'r', encoding='utf-8') as f:
             js = f.read()
@@ -248,11 +232,12 @@ class TestUIPhase2ApiAndTemplates(unittest.TestCase):
         self.assertIn('openFixSystem', js)
         self.assertIn('closeFixSystem', js)
         self.assertIn('renderFixSystemGuidance', js)
-        self.assertIn('renderSensorDiagnostics', js)
-        self.assertIn('renderCategoryChart', js)
+        self.assertIn('loadHomeOverview', js)
+        self.assertIn('renderTimeline', js)
         self.assertIn('btn-fix', js)
         self.assertIn('copy-cmd-btn', js)
         self.assertIn('/api/guidance', js)
+        self.assertIn('/api/overview', js)
 
     def test_static_css_contains_phase2_styling_rules(self):
         """CSS contains sensor diagnostics, category bar, and Fix System drawer styles."""

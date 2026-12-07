@@ -35,9 +35,11 @@ class QuarantineManager:
         self.quarantine_dir = os.path.abspath(quarantine_dir)
         self.audit_ledger = audit_ledger or AuditLedger()
         self.enforce_acls = enforce_acls
+        self.acl_protected = False
+        self.last_audit_record: Optional[Dict[str, Any]] = None
         os.makedirs(self.quarantine_dir, exist_ok=True)
         if self.enforce_acls:
-            apply_windows_acl(self.quarantine_dir, raise_on_failure=False)
+            self.acl_protected = bool(apply_windows_acl(self.quarantine_dir, raise_on_failure=False))
 
     def quarantine_file(
         self,
@@ -47,6 +49,7 @@ class QuarantineManager:
         reason: Optional[str] = None,
         threat_name: Optional[str] = None,
         analyst: Optional[str] = None,
+        analyst_id: Optional[str] = None,
         **kwargs,
     ) -> Optional[str]:
         """
@@ -74,7 +77,8 @@ class QuarantineManager:
 
         try:
             os.makedirs(self.quarantine_dir, exist_ok=True)
-            apply_windows_acl(self.quarantine_dir, raise_on_failure=False)
+            if self.enforce_acls:
+                self.acl_protected = bool(apply_windows_acl(self.quarantine_dir, raise_on_failure=False))
 
             norm_name = os.path.basename(norm_source)
             destination = os.path.join(self.quarantine_dir, norm_name)
@@ -84,8 +88,10 @@ class QuarantineManager:
 
             sha256 = self._calculate_sha256(norm_source)
             shutil.move(norm_source, destination)
-            apply_windows_acl(destination, raise_on_failure=False)
+            if self.enforce_acls:
+                apply_windows_acl(destination, raise_on_failure=False)
 
+            effective_analyst = str((analyst_id or analyst) if (analyst_id or analyst) is not None else "system_auto").strip()
             # Store companion metadata
             meta = {
                 "filename": os.path.basename(destination),
@@ -93,6 +99,7 @@ class QuarantineManager:
                 "sha256": sha256,
                 "finding_id": finding_id or "",
                 "detection_reason": effective_reason,
+                "analyst_id": effective_analyst,
                 "quarantined_at": get_utc_iso_timestamp(),
                 "review_status": "quarantined",
             }
@@ -100,12 +107,13 @@ class QuarantineManager:
             try:
                 with open(meta_path, "w", encoding="utf-8") as f:
                     json.dump(meta, f, indent=2)
-                apply_windows_acl(meta_path, raise_on_failure=False)
+                if self.enforce_acls:
+                    apply_windows_acl(meta_path, raise_on_failure=False)
             except Exception as meta_exc:
                 logger.warning("Could not write quarantine metadata: %s", meta_exc)
 
             # Record into tamper-evident audit ledger
-            self.audit_ledger.append_record(
+            self.last_audit_record = self.audit_ledger.append_record(
                 "quarantine_containment",
                 {
                     "action": "quarantine_containment",
@@ -113,7 +121,9 @@ class QuarantineManager:
                     "destination_path": destination,
                     "sha256": sha256,
                     "finding_id": finding_id,
+                    "analyst_id": effective_analyst,
                     "detection_reason": effective_reason,
+                    "outcome": "QUARANTINED",
                     "timestamp": get_utc_iso_timestamp(),
                 }
             )
@@ -212,8 +222,8 @@ class QuarantineManager:
             "total_bytes": total_bytes,
             "total_size_bytes": total_bytes,
             "total_size_kb": round(total_bytes / 1024, 2),
-            "acl_protected": True,
-            "acl_enforced": getattr(self, "enforce_acls", True),
+            "acl_protected": bool(getattr(self, "acl_protected", False)),
+            "acl_enforced": bool(getattr(self, "acl_protected", False)),
         }
 
     def get_file_details(self, filename: str) -> Optional[Dict[str, Any]]:
@@ -334,10 +344,14 @@ class QuarantineManager:
 
         # Hash integrity check
         meta_path = source_path + ".meta.json"
-        if not expected_sha256 and os.path.exists(meta_path):
+        meta_finding_id = ""
+        if os.path.exists(meta_path):
             try:
                 with open(meta_path, "r", encoding="utf-8") as f:
-                    expected_sha256 = json.load(f).get("sha256")
+                    meta_obj = json.load(f)
+                    meta_finding_id = meta_obj.get("finding_id", "")
+                    if not expected_sha256:
+                        expected_sha256 = meta_obj.get("sha256")
             except Exception:
                 pass
 
@@ -374,11 +388,13 @@ class QuarantineManager:
                 "source_quarantine": source_path,
                 "restored_destination": norm_dest,
                 "sha256": current_sha256,
+                "finding_id": meta_finding_id,
                 "analyst_id": clean_analyst,
                 "justification": clean_just,
+                "outcome": "RESTORED",
                 "restored_at": get_utc_iso_timestamp(),
             }
-            self.audit_ledger.append_record("quarantine_restoration", restore_record)
+            self.last_audit_record = self.audit_ledger.append_record("quarantine_restoration", restore_record)
 
             return True, f"Successfully restored '{clean_name}' to '{norm_dest}'"
         except Exception as exc:
@@ -411,27 +427,59 @@ class QuarantineManager:
             return False, "Audit ledger unavailable or compromised; purge aborted (fail-closed policy)"
 
         sha256 = self._calculate_sha256(source_path)
+        meta_path = source_path + ".meta.json"
+        meta_finding_id = ""
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta_finding_id = json.load(f).get("finding_id", "")
+            except Exception:
+                pass
+        intent = {
+            "action": "quarantine_purge_authorized",
+            "filename": clean_name,
+            "sha256": sha256,
+            "finding_id": meta_finding_id,
+            "analyst_id": clean_analyst,
+            "justification": clean_just,
+            "status": "PENDING",
+            "timestamp": get_utc_iso_timestamp(),
+        }
         try:
+            # Record intent before irreversible deletion so an audit failure cannot
+            # happen only after the artifact has already disappeared.
+            self.last_audit_record = self.audit_ledger.append_record("quarantine_purge_intent", intent)
             os.remove(source_path)
 
-            meta_path = source_path + ".meta.json"
+            metadata_removed = True
             if os.path.exists(meta_path):
                 try:
                     os.remove(meta_path)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    metadata_removed = False
+                    logger.error("Purged %s but could not remove metadata sidecar: %s", clean_name, exc)
 
-            # Log purge to tamper-evident audit ledger
             purge_record = {
                 "action": "quarantine_purged",
                 "filename": clean_name,
                 "sha256": sha256,
-                "analyst_id": analyst_id,
-                "justification": justification,
+                "finding_id": meta_finding_id,
+                "analyst_id": clean_analyst,
+                "justification": clean_just,
+                "metadata_removed": metadata_removed,
+                "outcome": "PURGED",
                 "purged_at": get_utc_iso_timestamp(),
             }
-            self.audit_ledger.append_record("quarantine_purge", purge_record)
+            try:
+                self.last_audit_record = self.audit_ledger.append_record("quarantine_purge", purge_record)
+            except Exception as audit_exc:
+                # The pre-delete intent remains in the ledger; accurately report
+                # the completed delete while flagging a pending completion record.
+                logger.critical("Artifact purged but completion audit append failed: %s", audit_exc)
+                return True, f"Purged '{clean_name}'; completion audit record needs review (status: PENDING_AUDIT_LOG)"
 
+            if not metadata_removed:
+                return True, f"Purged '{clean_name}', but its metadata sidecar could not be removed"
             return True, f"Successfully purged '{clean_name}' from quarantine store"
         except Exception as exc:
             return False, f"Failed to purge file: {exc}"

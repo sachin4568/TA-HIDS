@@ -6,6 +6,7 @@ import os
 import secrets
 import stat
 import sys
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from finding import Finding, get_utc_iso_timestamp
@@ -13,6 +14,20 @@ from finding import Finding, get_utc_iso_timestamp
 logger = logging.getLogger(__name__)
 
 GENESIS_PREV_HASH = "0" * 64
+
+_ledger_lock_guard = threading.Lock()
+_ledger_path_locks: Dict[str, threading.RLock] = {}
+
+
+def _get_ledger_path_lock(path: str) -> threading.RLock:
+    """Share one append lock across all ledger objects targeting the same file."""
+    normalized = os.path.normcase(os.path.abspath(path))
+    with _ledger_lock_guard:
+        lock = _ledger_path_locks.get(normalized)
+        if lock is None:
+            lock = threading.RLock()
+            _ledger_path_locks[normalized] = lock
+        return lock
 
 # Windows-specific security APIs
 try:
@@ -176,6 +191,7 @@ class AuditLedger:
         security_mode: str = "windows_enforced",
     ):
         self.ledger_path = os.path.abspath(ledger_path)
+        self._append_lock = _get_ledger_path_lock(self.ledger_path)
         self.checkpoint_path = os.path.abspath(checkpoint_path)
         self.key_path = os.path.abspath(key_path)
         self.security_mode = security_mode.strip().lower()
@@ -186,38 +202,39 @@ class AuditLedger:
         self.acl_enforced = False
         self.protection_status = "INITIALIZING"
 
-        os.makedirs(os.path.dirname(self.ledger_path), exist_ok=True)
-        os.makedirs(os.path.dirname(self.checkpoint_path), exist_ok=True)
-        os.makedirs(os.path.dirname(self.key_path), exist_ok=True)
-
-        # Protect checkpoint directory immediately
-        if self.is_enforced:
-            dir_acl_ok = apply_windows_acl(os.path.dirname(self.key_path), raise_on_failure=False)
-            if not dir_acl_ok:
-                logger.warning("Could not set strict ACL on checkpoint directory: %s", os.path.dirname(self.key_path))
-
         self.last_sequence: int = -1
         self.last_hash: str = GENESIS_PREV_HASH
         self.is_compromised: bool = False
         self.compromise_errors: List[str] = []
 
-        try:
-            self.secret_key = self._load_or_create_key()
-            if self.is_enforced and self.dpapi_active and self.acl_enforced:
-                self.protection_status = "WINDOWS_ENFORCED_PROTECTED"
-            elif self.is_enforced:
-                self.protection_status = "WINDOWS_ENFORCED_DEGRADED"
-            else:
-                self.protection_status = "UNPROTECTED_PORTABLE_DEV_MODE"
-        except SecurityProtectionError as exc:
-            self.secret_key = b""
-            self.is_compromised = True
-            self.protection_status = f"FAILED_CLOSED_PROTECTION_ERROR: {exc}"
-            self.compromise_errors.append(str(exc))
-            logger.critical("LEDGER SECURITY INITIALIZATION FAILED: %s", exc)
-            return
+        with self._append_lock:
+            os.makedirs(os.path.dirname(self.ledger_path), exist_ok=True)
+            os.makedirs(os.path.dirname(self.checkpoint_path), exist_ok=True)
+            os.makedirs(os.path.dirname(self.key_path), exist_ok=True)
 
-        self._recover_state()
+            # Protect checkpoint directory immediately
+            if self.is_enforced:
+                dir_acl_ok = apply_windows_acl(os.path.dirname(self.key_path), raise_on_failure=False)
+                if not dir_acl_ok:
+                    logger.warning("Could not set strict ACL on checkpoint directory: %s", os.path.dirname(self.key_path))
+
+            try:
+                self.secret_key = self._load_or_create_key()
+                if self.is_enforced and self.dpapi_active and self.acl_enforced:
+                    self.protection_status = "WINDOWS_ENFORCED_PROTECTED"
+                elif self.is_enforced:
+                    self.protection_status = "WINDOWS_ENFORCED_DEGRADED"
+                else:
+                    self.protection_status = "UNPROTECTED_PORTABLE_DEV_MODE"
+            except SecurityProtectionError as exc:
+                self.secret_key = b""
+                self.is_compromised = True
+                self.protection_status = f"FAILED_CLOSED_PROTECTION_ERROR: {exc}"
+                self.compromise_errors.append(str(exc))
+                logger.critical("LEDGER SECURITY INITIALIZATION FAILED: %s", exc)
+                return
+
+            self._recover_state()
 
     def _load_or_create_key(self) -> bytes:
         """
@@ -417,123 +434,167 @@ class AuditLedger:
         Append a tamper-evident record.
         FAILS CLOSED: Refuses to append if the ledger integrity has been compromised.
         """
-        if self.is_compromised:
-            raise LedgerCompromisedError(
-                f"Ledger is compromised and failed closed: {'; '.join(self.compromise_errors)}"
-            )
+        with self._append_lock:
+            if self.is_compromised:
+                raise LedgerCompromisedError(
+                    f"Ledger is compromised and failed closed: {'; '.join(self.compromise_errors)}"
+                )
 
-        next_seq = self.last_sequence + 1
-        ts = timestamp or get_utc_iso_timestamp()
-        prev_h = self.last_hash
+            # Another AuditLedger instance in this process may have appended
+            # since this instance was opened. Refresh the tail while holding
+            # the shared path lock so independent workers never reuse a seq/hash.
+            if os.path.exists(self.ledger_path) and os.path.getsize(self.ledger_path):
+                with open(self.ledger_path, "rb") as existing:
+                    existing.seek(0, os.SEEK_END)
+                    end = existing.tell()
+                    existing.seek(max(0, end - 1024 * 1024), os.SEEK_SET)
+                    tail_lines = existing.read().splitlines()
+                try:
+                    tail_record = json.loads(tail_lines[-1].decode("utf-8"))
+                    tail_sequence = int(tail_record["sequence"])
+                    tail_hash = str(tail_record["record_hash"])
+                    if tail_sequence < self.last_sequence or (tail_sequence == self.last_sequence and tail_hash != self.last_hash):
+                        raise ValueError("ledger tail conflicts with this verified instance")
+                    self.last_sequence, self.last_hash = tail_sequence, tail_hash
+                except Exception as exc:
+                    self.is_compromised = True
+                    self.compromise_errors = [f"Could not safely refresh ledger tail: {exc}"]
+                    raise LedgerCompromisedError(self.compromise_errors[0]) from exc
 
-        if isinstance(payload, Finding):
-            payload_data = payload.to_dict()
-        else:
-            payload_data = dict(payload)
+            next_seq = self.last_sequence + 1
+            ts = timestamp or get_utc_iso_timestamp()
+            prev_h = self.last_hash
 
-        payload_canon = canonical_json(payload_data)
-        record_hash = compute_record_hash(next_seq, ts, prev_h, record_type, payload_canon)
+            if isinstance(payload, Finding):
+                payload_data = payload.to_dict()
+            else:
+                payload_data = dict(payload)
 
-        record = {
-            "sequence": next_seq,
-            "timestamp": ts,
-            "prev_hash": prev_h,
-            "record_type": record_type,
-            "payload": payload_data,
-            "record_hash": record_hash,
-        }
+            payload_canon = canonical_json(payload_data)
+            record_hash = compute_record_hash(next_seq, ts, prev_h, record_type, payload_canon)
 
-        with open(self.ledger_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+            record = {
+                "sequence": next_seq,
+                "timestamp": ts,
+                "prev_hash": prev_h,
+                "record_type": record_type,
+                "payload": payload_data,
+                "record_hash": record_hash,
+            }
 
-        self.last_sequence = next_seq
-        self.last_hash = record_hash
+            with open(self.ledger_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
 
-        self._write_checkpoint(next_seq, record_hash, prev_h, ts)
-        return record
+            self.last_sequence = next_seq
+            self.last_hash = record_hash
+
+            self._write_checkpoint(next_seq, record_hash, prev_h, ts)
+            return record
 
     def verify_integrity(self) -> Tuple[bool, List[str]]:
         """
         Verify the complete hash chain from genesis and validate against the separately protected checkpoint.
         """
-        errors: List[str] = []
+        with self._append_lock:
+            errors: List[str] = []
 
-        if not os.path.exists(self.ledger_path):
-            if os.path.exists(self.checkpoint_path):
-                errors.append("Checkpoint exists but ledger file is missing!")
-                return False, errors
-            return True, []
+            if not os.path.exists(self.ledger_path):
+                if os.path.exists(self.checkpoint_path):
+                    errors.append("Checkpoint exists but ledger file is missing!")
+                    self.is_compromised = True
+                    self.compromise_errors = list(errors)
+                    return False, errors
+                return True, []
 
-        expected_seq = 0
-        expected_prev_hash = GENESIS_PREV_HASH
-        last_record = None
+            expected_seq = 0
+            expected_prev_hash = GENESIS_PREV_HASH
+            last_record = None
 
-        with open(self.ledger_path, "r", encoding="utf-8") as f:
-            line_num = 0
-            for line in f:
-                line_num += 1
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    errors.append(f"Line {line_num}: Malformed JSON in ledger: {exc}")
-                    break
+            with open(self.ledger_path, "r", encoding="utf-8") as f:
+                line_num = 0
+                for line in f:
+                    line_num += 1
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        errors.append(f"Line {line_num}: Malformed JSON in ledger: {exc}")
+                        break
 
-                seq = record.get("sequence")
-                ts = record.get("timestamp")
-                prev_h = record.get("prev_hash")
-                rec_type = record.get("record_type")
-                payload = record.get("payload")
-                stored_hash = record.get("record_hash")
+                    seq = record.get("sequence")
+                    ts = record.get("timestamp")
+                    prev_h = record.get("prev_hash")
+                    rec_type = record.get("record_type")
+                    payload = record.get("payload")
+                    stored_hash = record.get("record_hash")
 
-                if seq != expected_seq:
-                    errors.append(f"Line {line_num}: Sequence mismatch (expected {expected_seq}, found {seq})")
+                    if seq != expected_seq:
+                        errors.append(f"Line {line_num}: Sequence mismatch (expected {expected_seq}, found {seq})")
 
-                if prev_h != expected_prev_hash:
-                    errors.append(f"Line {line_num} (Seq {seq}): Hash chain broken! Expected prev_hash {expected_prev_hash}, found {prev_h}")
+                    if prev_h != expected_prev_hash:
+                        errors.append(f"Line {line_num} (Seq {seq}): Hash chain broken! Expected prev_hash {expected_prev_hash}, found {prev_h}")
 
-                payload_canon = canonical_json(payload)
-                recomputed_hash = compute_record_hash(seq, ts, prev_h, rec_type, payload_canon)
-                if recomputed_hash != stored_hash:
-                    errors.append(f"Line {line_num} (Seq {seq}): Record hash tampering! Stored {stored_hash}, computed {recomputed_hash}")
+                    payload_canon = canonical_json(payload)
+                    recomputed_hash = compute_record_hash(seq, ts, prev_h, rec_type, payload_canon)
+                    if recomputed_hash != stored_hash:
+                        errors.append(f"Line {line_num} (Seq {seq}): Record hash tampering! Stored {stored_hash}, computed {recomputed_hash}")
 
-                expected_seq = seq + 1
-                expected_prev_hash = stored_hash
-                last_record = record
+                    expected_seq = seq + 1
+                    expected_prev_hash = stored_hash
+                    last_record = record
 
-        if not os.path.exists(self.checkpoint_path):
-            if last_record is not None:
-                errors.append("Protected checkpoint file is missing!")
+            if not os.path.exists(self.checkpoint_path):
+                if last_record is not None:
+                    errors.append("Protected checkpoint file is missing!")
+                if errors:
+                    self.is_compromised = True
+                    self.compromise_errors = list(errors)
+                return len(errors) == 0, errors
+
+            try:
+                with open(self.checkpoint_path, "r", encoding="utf-8") as f:
+                    wrapped = json.load(f)
+
+                checkpoint_payload = wrapped.get("checkpoint", {})
+                stored_signature = wrapped.get("signature", "")
+
+                expected_signature = self._sign_checkpoint(checkpoint_payload)
+                if not hmac.compare_digest(stored_signature, expected_signature):
+                    errors.append("CHECKPOINT FORGERY DETECTED: Checkpoint HMAC signature invalid! Checkpoint has been tampered with.")
+
+                if last_record is not None:
+                    if checkpoint_payload.get("sequence") != last_record.get("sequence"):
+                        errors.append(
+                            f"CHECKPOINT MISMATCH: Checkpoint sequence {checkpoint_payload.get('sequence')} != ledger sequence {last_record.get('sequence')}"
+                        )
+                    if checkpoint_payload.get("record_hash") != last_record.get("record_hash"):
+                        errors.append(
+                            f"CHECKPOINT HASH MISMATCH: Checkpoint hash {checkpoint_payload.get('record_hash')} != ledger final hash {last_record.get('record_hash')}"
+                        )
+                elif checkpoint_payload.get("sequence") is not None and checkpoint_payload.get("sequence") >= 0:
+                    errors.append("Checkpoint specifies non-empty ledger, but ledger file is empty!")
+
+            except Exception as exc:
+                errors.append(f"Failed to read/verify protected checkpoint: {exc}")
+
+            if errors:
+                self.is_compromised = True
+                self.compromise_errors = list(errors)
             return len(errors) == 0, errors
 
-        try:
-            with open(self.checkpoint_path, "r", encoding="utf-8") as f:
-                wrapped = json.load(f)
-
-            checkpoint_payload = wrapped.get("checkpoint", {})
-            stored_signature = wrapped.get("signature", "")
-
-            expected_signature = self._sign_checkpoint(checkpoint_payload)
-            if not hmac.compare_digest(stored_signature, expected_signature):
-                errors.append("CHECKPOINT FORGERY DETECTED: Checkpoint HMAC signature invalid! Checkpoint has been tampered with.")
-
-            if last_record is not None:
-                if checkpoint_payload.get("sequence") != last_record.get("sequence"):
-                    errors.append(
-                        f"CHECKPOINT MISMATCH: Checkpoint sequence {checkpoint_payload.get('sequence')} != ledger sequence {last_record.get('sequence')}"
-                    )
-                if checkpoint_payload.get("record_hash") != last_record.get("record_hash"):
-                    errors.append(
-                        f"CHECKPOINT HASH MISMATCH: Checkpoint hash {checkpoint_payload.get('record_hash')} != ledger final hash {last_record.get('record_hash')}"
-                    )
-            elif checkpoint_payload.get("sequence") is not None and checkpoint_payload.get("sequence") >= 0:
-                errors.append("Checkpoint specifies non-empty ledger, but ledger file is empty!")
-
-        except Exception as exc:
-            errors.append(f"Failed to read/verify protected checkpoint: {exc}")
-
-        return len(errors) == 0, errors
+    def get_recovery_action(self) -> Optional[str]:
+        """Return explicit operator recovery steps when the audit ledger has failed verification."""
+        if not self.is_compromised:
+            return None
+        return (
+            f"Audit ledger verification failed at {self.ledger_path} "
+            f"({'; '.join(self.compromise_errors[:3])}). "
+            "Do NOT truncate or overwrite the existing ledger. "
+            "1) Preserve and archive the damaged audit_ledger.jsonl and checkpoint_store/ for forensic review; "
+            "2) Re-verify checkpoint_store/checkpoint.key; "
+            "3) Once forensic preservation is complete, rotate to a new ledger file path in config.ini [LEDGER] and restart HIDS."
+        )

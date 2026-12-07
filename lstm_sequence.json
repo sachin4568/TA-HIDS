@@ -1,0 +1,7 @@
+{
+  "model_version": "1.0.0",
+  "vocab_size": 9,
+  "hidden_dim": 32,
+  "embedding_dim": 16,
+  "trained": true
+}

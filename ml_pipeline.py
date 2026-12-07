@@ -100,25 +100,42 @@ class IsolationForestFeatureExtractor:
         """
         Extract fixed 16-dimensional normalized feature vector from event dictionary.
         Returns (feature_array, raw_features_dict).
+        Raises ValueError on non-dict or non-finite numeric fields.
         """
-        path = str(event_data.get("path") or event_data.get("process_path") or "").lower()
-        name = str(event_data.get("name") or event_data.get("process_name") or os.path.basename(path)).lower()
+        if not isinstance(event_data, dict):
+            raise ValueError("Event data must be a dictionary")
+
+        raw_path = str(event_data.get("path") or event_data.get("process_path") or "").lower()
+        eval_path = str(event_data.get("ml_eval_path") or raw_path).lower()
+        name = str(event_data.get("name") or event_data.get("process_name") or os.path.basename(raw_path)).lower()
         parent_name = str(event_data.get("parent_name") or "unknown").lower()
         parent_path = str(event_data.get("parent_path") or "").lower()
+        is_file_event = str(event_data.get("source") or event_data.get("event_type") or "").lower() == "file"
         raw_cmdline = str(event_data.get("command_line") or event_data.get("cmdline") or "")
         cmdline = scrub_secrets(raw_cmdline)
 
-        # 1. Path indicators
+        # 1. Path indicators (use ml_eval_path when supplied so watch-root prefixes don't mask/inflate Temp flags)
+        path = raw_path
         path_is_system = 1.0 if any(path.startswith(sd) for sd in SYSTEM_DIRECTORIES) else 0.0
-        path_is_user = 1.0 if ("\\users\\" in path or "\\appdata\\" in path) else 0.0
-        path_is_temp = 1.0 if ("\\temp\\" in path or "\\tmp\\" in path or "\\users\\public\\" in path or "users\\public" in path) else 0.0
+        path_is_user = 1.0 if ("\\users\\" in eval_path or "\\appdata\\" in eval_path) else 0.0
+        path_is_temp = 1.0 if ("\\temp\\" in eval_path or "\\tmp\\" in eval_path or "\\users\\public\\" in eval_path or "users\\public" in eval_path) else 0.0
 
         # 2. Extension
         _, ext = os.path.splitext(path or name)
         has_susp_ext = 1.0 if ext.lower() in SUSPICIOUS_EXTENSIONS else 0.0
 
         # 3. File size (log scaled: ~5 for 100KB, ~7 for 10MB, normalized / 8.0)
-        size_bytes = float(event_data.get("size_bytes") or event_data.get("size") or 0)
+        raw_size = event_data.get("size_bytes")
+        if raw_size is None:
+            raw_size = event_data.get("size", 0)
+        if raw_size is None:
+            raw_size = 0
+        try:
+            size_bytes = float(raw_size)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed size_bytes value: {raw_size!r}") from exc
+        if not math.isfinite(size_bytes) or size_bytes < 0:
+            raise ValueError(f"Non-finite or negative size_bytes value: {raw_size!r}")
         file_size_log = min(1.0, math.log10(size_bytes + 1.0) / 8.0) if size_bytes > 0 else 0.0
 
         # 4. Process tree relationship
@@ -129,21 +146,31 @@ class IsolationForestFeatureExtractor:
         parent_is_office_browser = 1.0 if (parent_name in OFFICE_BROWSER_EXES and not is_browser_child) else 0.0
 
         # 5. Temporal
-        hour = time.localtime().tm_hour
+        explicit_hour = event_data.get("hour")
+        if explicit_hour is not None:
+            try:
+                hour = int(explicit_hour)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Malformed hour value: {explicit_hour!r}") from exc
+            if not 0 <= hour <= 23:
+                raise ValueError(f"Out-of-range hour value: {explicit_hour!r}")
+        else:
+            hour = time.localtime().tm_hour
         is_late_night = 1.0 if hour in (23, 0, 1, 2, 3, 4, 5) else 0.0
 
         # 6. Network context
         connections = event_data.get("connections") or []
-        num_connections = len(connections) if isinstance(connections, list) else 0
+        if not isinstance(connections, list):
+            raise ValueError("connections field must be a list")
+        num_connections = len(connections)
         num_connections_scaled = min(1.0, num_connections / 20.0)
         has_remote = 0.0
-        if isinstance(connections, list):
-            for c in connections:
-                if isinstance(c, dict):
-                    r_addr = c.get("raddr") or ()
-                    if r_addr and len(r_addr) >= 1 and r_addr[0] not in ("127.0.0.1", "::1", "localhost"):
-                        has_remote = 1.0
-                        break
+        for c in connections:
+            if isinstance(c, dict):
+                r_addr = c.get("raddr") or ()
+                if r_addr and len(r_addr) >= 1 and r_addr[0] not in ("127.0.0.1", "::1", "localhost"):
+                    has_remote = 1.0
+                    break
 
         # 7. Command line complexity
         cmd_len = len(cmdline)
@@ -152,14 +179,21 @@ class IsolationForestFeatureExtractor:
 
         # 8. Data availability flags (CRITICAL: missing data is an explicit anomaly input)
         data_avail = event_data.get("data_availability") or {}
+        if not isinstance(data_avail, dict):
+            data_avail = {}
         conn_avail = str(data_avail.get("connections") or "")
         parent_avail = str(data_avail.get("parent_pid") or data_avail.get("parent_ancestry") or "")
         net_unavailable = 1.0 if conn_avail.startswith("UNAVAILABLE") else 0.0
-        parent_unavailable = 1.0 if parent_avail.startswith("UNAVAILABLE") or parent_name == "unknown" else 0.0
+        parent_unavailable = 1.0 if (parent_avail.startswith("UNAVAILABLE") or (not is_file_event and parent_name == "unknown")) else 0.0
 
         # 9. Signer status
-        signer_status = event_data.get("signer_status") or "unknown"
-        is_unsigned = 1.0 if signer_status not in ("valid", "trusted_catalog", "microsoft_signed") else 0.0
+        signer_status = str(event_data.get("signer_status") or "unknown").lower()
+        if signer_status in ("valid", "trusted_catalog", "microsoft_signed", "not_applicable"):
+            is_unsigned = 0.0
+        elif is_file_event and ext.lower() not in SUSPICIOUS_EXTENSIONS:
+            is_unsigned = 0.0
+        else:
+            is_unsigned = 1.0
 
         # Helper risk signals for explainability
         cmd_lower = cmdline.lower()
@@ -188,6 +222,8 @@ class IsolationForestFeatureExtractor:
         }
 
         vector = np.array([features_dict[name] for name in self.FEATURE_NAMES], dtype=np.float32)
+        if not np.all(np.isfinite(vector)):
+            raise ValueError("Extracted feature vector contains non-finite values")
         return vector, features_dict
 
 
@@ -252,6 +288,7 @@ class MLDetectionPipeline:
         lstm_model_path: str = "lstm_sequence.json",
         if_threshold: float = 0.65,
         lstm_threshold: float = 0.70,
+        lstm_session_timeout_seconds: float = 300.0,
         signing_key: Optional[bytes] = None,
     ):
         self.enabled = enabled
@@ -269,6 +306,7 @@ class MLDetectionPipeline:
         self.lstm_detector = LSTMSequenceAnomalyDetector(
             model_path=lstm_model_path,
             threshold=lstm_threshold,
+            session_timeout_seconds=lstm_session_timeout_seconds,
             signing_key=signing_key,
         )
 
@@ -281,6 +319,13 @@ class MLDetectionPipeline:
         """
         Evaluate an event with ML models.
         Preserves Layer 1: If has_signature_match is True, does not produce duplicate ML findings.
+
+        Threshold Calibration Notes:
+        - Isolation Forest threshold (default 0.65): maps Liu et al. path-length score
+          in [0, 1] where normal inliers score ~0.40-0.55 and isolated outliers score >= 0.65.
+        - LSTM Sequence threshold (default 0.70): maps sigmoid-scaled transition NLL in [0, 1]
+          where learned benign chains score < 0.55 and unexpected transitions score >= 0.70.
+        Thresholds are configurable via [ML] isolation_forest_threshold / lstm_threshold in config.ini.
         """
         if not self.enabled or has_signature_match:
             return []
@@ -289,11 +334,13 @@ class MLDetectionPipeline:
         path = str(event_dict.get("path") or event_dict.get("process_path") or "")
         name = str(event_dict.get("name") or event_dict.get("process_name") or os.path.basename(path) or "unknown")
         pid = event_dict.get("pid")
+        parent_pid = event_dict.get("parent_pid")
+        scrubbed_cmd = scrub_secrets(str(event_dict.get("command_line") or event_dict.get("cmdline") or ""))
         norm_path, _ = normalize_path(path) if path else (None, None)
 
         # 1. Isolation Forest Evaluation
         if_res = self.if_detector.score_event(event_dict)
-        if if_res.get("is_anomaly", False):
+        if if_res.get("is_anomaly", False) and if_res.get("trained", False):
             score = if_res["score"]
             top_features_desc = ", ".join(f"{f['feature']}({round(f['observed_value'], 2)})" for f in if_res.get("top_contributing_features", []))
             msg = f"ISOLATION FOREST ANOMALY: {name} (Score: {score:.2f} >= {if_res['threshold']}) - Top contributors: {top_features_desc}"
@@ -305,12 +352,20 @@ class MLDetectionPipeline:
                 message=msg,
                 severity=severity,
                 confidence=conf,
+                detection_methods=["isolation_forest"],
+                detection_source="isolation_forest",
+                rule_or_model_version=f"ml:isolation_forest@{self.if_detector.MODEL_VERSION}",
                 rule_or_detector_version=f"ml:isolation_forest@{self.if_detector.MODEL_VERSION}",
                 response_status="shadow_mode_monitored" if self.shadow_mode else "alert_only",
+                action_result="Alerted (ML Shadow Mode)" if self.shadow_mode else "Alerted (ML Anomaly)",
                 evidence={
+                    "detector": "isolation_forest",
                     "model": "isolation_forest",
+                    "model_version": self.if_detector.MODEL_VERSION,
+                    "model_status": if_res.get("status", self.if_detector.status),
                     "score": score,
                     "threshold": if_res["threshold"],
+                    "contributing_features": if_res.get("top_contributing_features", []),
                     "top_features": if_res.get("top_contributing_features", []),
                     "data_availability": event_dict.get("data_availability", {}),
                     "shadow_mode": self.shadow_mode,
@@ -318,7 +373,10 @@ class MLDetectionPipeline:
                 data_availability=event_dict.get("data_availability", {}),
                 risk_score=int(score * 100),
                 process_name=name,
+                pid=pid,
+                parent_pid=parent_pid,
                 process_path=norm_path or path,
+                command_line=scrubbed_cmd,
                 action_taken="Shadow Mode Monitored" if self.shadow_mode else "Detected",
                 alert_type="Anomaly",
             )
@@ -327,7 +385,7 @@ class MLDetectionPipeline:
         # 2. LSTM Sequence Evaluation
         sess_id = session_key or str(pid or name)
         lstm_res = self.lstm_detector.record_and_score_event(sess_id, event_dict)
-        if lstm_res.get("is_anomaly", False):
+        if lstm_res.get("is_anomaly", False) and lstm_res.get("trained", False):
             score = lstm_res["score"]
             unexpected = lstm_res.get("unexpected_transitions", [])
             trans_desc = "; ".join(f"{u['from_token']}->{u['to_token']} (p={u['transition_probability']})" for u in unexpected) if unexpected else "Rare behavioral sequence"
@@ -340,10 +398,17 @@ class MLDetectionPipeline:
                 message=msg,
                 severity=severity,
                 confidence=conf,
+                detection_methods=["lstm"],
+                detection_source="lstm",
+                rule_or_model_version=f"ml:lstm_sequence@{self.lstm_detector.MODEL_VERSION}",
                 rule_or_detector_version=f"ml:lstm_sequence@{self.lstm_detector.MODEL_VERSION}",
                 response_status="shadow_mode_monitored" if self.shadow_mode else "alert_only",
+                action_result="Alerted (ML Shadow Mode)" if self.shadow_mode else "Alerted (ML Anomaly)",
                 evidence={
+                    "detector": "lstm",
                     "model": "lstm_sequence",
+                    "model_version": self.lstm_detector.MODEL_VERSION,
+                    "model_status": lstm_res.get("status", self.lstm_detector.status),
                     "score": score,
                     "threshold": lstm_res["threshold"],
                     "sequence_tokens": lstm_res.get("sequence_tokens", []),
@@ -353,13 +418,46 @@ class MLDetectionPipeline:
                 data_availability=event_dict.get("data_availability", {}),
                 risk_score=int(score * 100),
                 process_name=name,
+                pid=pid,
+                parent_pid=parent_pid,
                 process_path=norm_path or path,
+                command_line=scrubbed_cmd,
                 action_taken="Shadow Mode Monitored" if self.shadow_mode else "Detected",
                 alert_type="Anomaly",
             )
             findings.append(finding)
 
         return findings
+
+    def get_model_status(self) -> Dict[str, Any]:
+        """Return operational state, versioning, thresholds, and drift metrics for ML detectors."""
+        if_status = self.if_detector.get_model_status()
+        lstm_status = self.lstm_detector.get_model_status()
+
+        is_tampered = bool(if_status.get("tampered") or lstm_status.get("tampered"))
+        all_trained = bool(if_status.get("trained") and lstm_status.get("trained"))
+        any_trained = bool(if_status.get("trained") or lstm_status.get("trained"))
+
+        if not self.enabled:
+            overall = "DISABLED"
+        elif is_tampered:
+            overall = "TAMPERED_UNAVAILABLE"
+        elif all_trained:
+            overall = "TRAINED_OPERATIONAL"
+        elif any_trained:
+            overall = "PARTIALLY_TRAINED"
+        else:
+            overall = "UNTRAINED_FALLBACK"
+
+        return {
+            "enabled": self.enabled,
+            "shadow_mode": self.shadow_mode,
+            "overall_status": overall,
+            "unknown_behavior_detection_active": bool(self.enabled and not is_tampered and all_trained),
+            "tampered": is_tampered,
+            "isolation_forest": if_status,
+            "lstm_sequence": lstm_status,
+        }
 
     def train_on_benign_observations(
         self,
@@ -380,4 +478,21 @@ class MLDetectionPipeline:
             "lstm_sequence": lstm_meta,
             "status": "MODELS_TRAINED_AND_SIGNED",
         }
+
+    def train_on_baseline(self, custom_events: Optional[List[Dict[str, Any]]] = None) -> Tuple[bool, Any]:
+        """Convenience method to retrain both models on reviewed benign events."""
+        events = custom_events
+        if not events:
+            events = [
+                {"name": "explorer.exe", "path": "C:\\Windows\\explorer.exe", "command_line": "C:\\Windows\\explorer.exe", "action": "process_created"},
+                {"name": "svchost.exe", "path": "C:\\Windows\\System32\\svchost.exe", "command_line": "svchost.exe -k netsvcs", "action": "process_created"},
+                {"name": "conhost.exe", "path": "C:\\Windows\\System32\\conhost.exe", "command_line": "conhost.exe", "action": "process_created"},
+                {"name": "notepad.exe", "path": "C:\\Windows\\notepad.exe", "command_line": "notepad.exe", "action": "process_created"},
+                {"name": "calc.exe", "path": "C:\\Windows\\calc.exe", "command_line": "calc.exe", "action": "process_created"},
+            ] * 20
+        try:
+            meta = self.train_on_benign_observations(events)
+            return True, meta
+        except Exception as exc:
+            return False, str(exc)
 

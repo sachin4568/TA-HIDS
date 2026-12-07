@@ -16,12 +16,14 @@ Verifies:
 """
 
 import hashlib
+import configparser
 import json
 import os
 import shutil
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from permission_safeguards import (
@@ -35,6 +37,7 @@ from quarantine_manager import QuarantineManager
 from hids import app, hids
 from incident_correlator import ResponsePolicyEngine
 from finding import Finding
+import hids as hids_module
 
 
 class TestPermissionSafeguardsCore(unittest.TestCase):
@@ -422,21 +425,26 @@ class TestPermissionApiEndpoints(unittest.TestCase):
 
     def test_audit_failure_causes_fail_closed_termination(self):
         """If the audit ledger is non-operational, state-changing actions fail closed."""
-        with patch.object(hids.audit_ledger, "is_operational", return_value=False):
-            res = self.client.post(
-                "/api/permissions/terminate",
-                headers={"X-CSRF-Token": self.csrf_token},
-                json={
-                    "pid": 4812,
-                    "process_name": "test.exe",
-                    "confirmed": True,
-                    "justification": "Valid justification with audit down"
-                }
-            )
-            self.assertEqual(res.status_code, 503)
-            data = res.get_json()
-            self.assertFalse(data["success"])
-            self.assertIn("Audit ledger unavailable", data["error"])
+        previous_policy = hids.config.getboolean("RESPONSE", "kill_process", fallback=False)
+        hids.config.set("RESPONSE", "kill_process", "true")
+        try:
+            with patch.object(hids.audit_ledger, "is_operational", return_value=False):
+                res = self.client.post(
+                    "/api/permissions/terminate",
+                    headers={"X-CSRF-Token": self.csrf_token},
+                    json={
+                        "pid": 4812,
+                        "process_name": "test.exe",
+                        "confirmed": True,
+                        "justification": "Valid justification with audit down"
+                    }
+                )
+                self.assertEqual(res.status_code, 503)
+                data = res.get_json()
+                self.assertFalse(data["success"])
+                self.assertIn("Audit ledger unavailable", data["error"])
+        finally:
+            hids.config.set("RESPONSE", "kill_process", str(previous_policy).lower())
 
 
 class TestPermissionManagerDOM(unittest.TestCase):
@@ -452,15 +460,14 @@ class TestPermissionManagerDOM(unittest.TestCase):
         self.assertIn('<meta name="csrf-token"', self.html)
 
     def test_view_permissions_structure(self):
-        """Permission Manager panel contains architecture banner, policy cards, and storage panel."""
+        """Permission Manager contains effective policy switches and storage controls."""
         self.assertIn('id="view-permissions"', self.html)
-        self.assertIn('id="perm-arch-kill-badge"', self.html)
-        self.assertIn('id="perm-arch-quar-badge"', self.html)
-        self.assertIn('id="perm-arch-audit-badge"', self.html)
-        self.assertIn('id="perm-kill-policy"', self.html)
-        self.assertIn('id="perm-quarantine-dir"', self.html)
-        self.assertIn('id="perm-ml-mode"', self.html)
-        self.assertIn('id="perm-acl-status"', self.html)
+        self.assertIn('id="perm-kill-policy-toggle"', self.html)
+        self.assertIn('id="perm-quarantine-policy-toggle"', self.html)
+        self.assertIn('role="switch"', self.html)
+        self.assertIn('id="policy-save-status"', self.html)
+        self.assertNotIn('id="perm-arch-kill-badge"', self.html)
+        self.assertNotIn('id="perm-arch-quar-badge"', self.html)
 
     def test_quarantine_storage_and_inventory_elements(self):
         """Quarantine storage metrics and inventory table exist in template."""
@@ -492,6 +499,202 @@ class TestPermissionManagerDOM(unittest.TestCase):
         self.assertIn('id="confirm-explicit-checkbox"', self.html)
         self.assertIn('id="confirm-submit-btn"', self.html)
         self.assertIn('id="toast-container"', self.html)
+
+
+class TestResponsePolicyTogglePersistence(unittest.TestCase):
+    """Policy switches persist atomically and update live response behavior."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="hids_policy_toggle_")
+        self.config_path = os.path.join(self.temp_dir, "config.ini")
+        with open(self.config_path, "w", encoding="utf-8") as config_file:
+            config_file.write("[RESPONSE]\nkill_process = false\nquarantine = true\n")
+        parser = configparser.ConfigParser()
+        parser.read(self.config_path, encoding="utf-8")
+        self.ledger = MagicMock()
+        self.ledger.is_operational.return_value = True
+        self.ledger.append_record.return_value = {"sequence": 7, "record_hash": "test-hash"}
+        self.fake_hids = SimpleNamespace(
+            config_file=self.config_path,
+            config=parser,
+            response_policy=SimpleNamespace(allow_kill_process=False, allow_quarantine=True),
+            audit_ledger=self.ledger,
+            csrf_manager=SimpleNamespace(validate_token=lambda token: token == "valid-test-token"),
+            internal_integrity=None,
+            log_database=None,
+        )
+        self.hids_patch = patch.object(hids_module, "hids", self.fake_hids)
+        self.acl_patch = patch.object(hids_module, "apply_windows_acl", return_value=True)
+        self.hids_patch.start()
+        self.acl_patch.start()
+        self.addCleanup(self.hids_patch.stop)
+        self.addCleanup(self.acl_patch.stop)
+        self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+        self.client = app.test_client()
+
+    def test_switch_persists_and_updates_runtime_policy(self):
+        response = self.client.post(
+            "/api/permissions/policy",
+            headers={"X-CSRF-Token": "valid-test-token"},
+            json={
+                "setting": "kill_process",
+                "enabled": True,
+                "confirmed": True,
+                "analyst_id": "test_operator",
+                "justification": "Approved test policy change",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.fake_hids.config.getboolean("RESPONSE", "kill_process"))
+        self.assertTrue(self.fake_hids.response_policy.allow_kill_process)
+        with open(self.config_path, encoding="utf-8") as config_file:
+            self.assertIn("kill_process = true", config_file.read())
+        self.ledger.append_record.assert_called_once()
+
+    def test_audit_outage_rejects_switch_without_changing_config(self):
+        self.ledger.is_operational.return_value = False
+        response = self.client.post(
+            "/api/permissions/policy",
+            headers={"X-CSRF-Token": "valid-test-token"},
+            json={
+                "setting": "kill_process",
+                "enabled": True,
+                "confirmed": True,
+                "analyst_id": "test_operator",
+                "justification": "Approved test policy change",
+            },
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(self.fake_hids.config.getboolean("RESPONSE", "kill_process"))
+        self.assertFalse(self.fake_hids.response_policy.allow_kill_process)
+
+    def test_quarantine_switch_updates_runtime_and_blocks_manual_quarantine(self):
+        response = self.client.post(
+            "/api/permissions/policy",
+            headers={"X-CSRF-Token": "valid-test-token"},
+            json={
+                "setting": "quarantine",
+                "enabled": False,
+                "confirmed": True,
+                "analyst_id": "test_operator",
+                "justification": "Disable quarantine for test",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.fake_hids.config.getboolean("RESPONSE", "quarantine"))
+        self.assertFalse(self.fake_hids.response_policy.allow_quarantine)
+
+        containment = self.client.post(
+            "/api/permissions/quarantine",
+            headers={"X-CSRF-Token": "valid-test-token"},
+            json={
+                "file_path": "C:\\temp\\test-sample.bin",
+                "confirmed": True,
+                "justification": "Verify policy switch applies",
+            },
+        )
+        self.assertEqual(containment.status_code, 403)
+        self.assertIn("Quarantine disabled", containment.get_json()["error"])
+
+
+class TestWindowsSecuritySettingsAndRiskAlerts(unittest.TestCase):
+    """Tests Windows security settings read-only inspection, Open Settings endpoint, and Risk Alert DOM/JS."""
+
+    def setUp(self):
+        self.client = app.test_client()
+        hids.csrf_manager = CSRFManager()
+        self.csrf_token = hids.csrf_manager.get_token()
+
+    def test_windows_settings_inspection_returns_expected_items(self):
+        """GET /api/permissions/windows-settings returns 6 core host security checks honestly."""
+        res = self.client.get("/api/permissions/windows-settings")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data["success"])
+        self.assertTrue(data["read_only"])
+
+        ids = {item["id"] for item in data["settings"]}
+        expected_ids = {
+            "defender_protection",
+            "firewall",
+            "smartscreen",
+            "uac",
+            "windows_update",
+            "ransomware_protection",
+        }
+        self.assertEqual(ids, expected_ids)
+        for item in data["settings"]:
+            self.assertIn("current_state", item)
+            self.assertIn("recommended_state", item)
+            self.assertIn("why_it_matters", item)
+            self.assertIn("settings_path", item)
+
+    def test_windows_settings_reports_managed_and_unknown_honestly(self):
+        """Managed Group Policy keys report 'Managed' and missing keys report 'Unknown' rather than guessing."""
+        import windows_security_settings as wss
+
+        # Policy present -> Managed
+        with patch.object(wss, "_read_reg_value", return_value=("OK", 1)):
+            fw = wss._inspect_firewall()
+            self.assertEqual(fw["current_state"], "Managed")
+            self.assertEqual(fw["state_category"], "managed")
+
+        # Missing/unreadable registry and unavailable service -> Unknown
+        with patch.object(wss, "_read_reg_value", return_value=("MISSING", None)), \
+             patch.object(wss, "_get_service_status", return_value=None):
+            sm = wss._inspect_smartscreen()
+            self.assertEqual(sm["current_state"], "Unknown")
+            self.assertEqual(sm["state_category"], "unknown")
+
+            wu = wss._inspect_windows_update()
+            self.assertEqual(wu["current_state"], "Unknown")
+
+            uac = wss._inspect_uac()
+            self.assertEqual(uac["current_state"], "Unknown")
+
+    def test_open_windows_setting_requires_csrf_and_validates_id(self):
+        """POST /api/permissions/windows-settings/open enforces CSRF and allowlist."""
+        # No CSRF -> 403
+        res_no_csrf = self.client.post("/api/permissions/windows-settings/open", json={"setting_id": "firewall"})
+        self.assertEqual(res_no_csrf.status_code, 403)
+
+        # Unknown setting_id -> 400
+        res_bad = self.client.post(
+            "/api/permissions/windows-settings/open",
+            headers={"X-CSRF-Token": self.csrf_token},
+            json={"setting_id": "calc.exe"},
+        )
+        self.assertEqual(res_bad.status_code, 400)
+
+        # Valid setting_id with mocked launcher -> 200
+        with patch("windows_security_settings.open_windows_security_setting", return_value=(True, "Opened", {"name": "Windows Firewall", "settings_path": "Windows Security", "settings_uri": "windowsdefender://network"})):
+            res_ok = self.client.post(
+                "/api/permissions/windows-settings/open",
+                headers={"X-CSRF-Token": self.csrf_token},
+                json={"setting_id": "firewall"},
+            )
+            self.assertEqual(res_ok.status_code, 200)
+            self.assertTrue(res_ok.get_json()["launched"])
+
+    def test_template_and_js_contain_risk_alerts_and_two_permission_areas(self):
+        """Verify risk notification region, HIDS vs Windows separation, and non-replay on page load."""
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="risk-notifications-region"', html)
+        self.assertIn('id="perm-area-hids-controls"', html)
+        self.assertIn('HIDS Response Controls', html)
+        self.assertIn('id="perm-area-windows-settings"', html)
+        self.assertIn('Windows Security Settings', html)
+        self.assertIn('id="winsec-settings-grid"', html)
+        self.assertIn('id="perm-refresh-winsec-btn"', html)
+
+        with open(os.path.join("static", "script.js"), "r", encoding="utf-8") as f:
+            js = f.read()
+        self.assertIn("showRiskNotification", js)
+        self.assertIn("dismissRiskNotification", js)
+        self.assertIn("processIncomingAlertsForNotifications", js)
+        self.assertIn("getAlertActionSummary", js)
+        self.assertIn("fetchWindowsSecuritySettings", js)
+        self.assertIn("/api/permissions/windows-settings", js)
 
 
 if __name__ == "__main__":

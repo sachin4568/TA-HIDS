@@ -160,23 +160,61 @@ class AlertDeduplicator:
             finding.evidence["last_seen"] = now_ts
             return True, finding
 
-        # Existing detection: update metadata
+        # Existing detection: inspect for changed response results or novel evidence
         entry = self._seen[dedup_key]
+        prev_finding = entry["latest_finding"]
+
+        response_changed = (
+            finding.response_status != prev_finding.response_status
+            or getattr(finding, "action_result", None) != getattr(prev_finding, "action_result", None)
+            or finding.action_taken != prev_finding.action_taken
+        )
+
+        # Check if evidence has meaningfully changed
+        evidence_changed = False
+        prev_yara = set(prev_finding.yara_rules or [])
+        curr_yara = set(finding.yara_rules or [])
+        if curr_yara - prev_yara:
+            evidence_changed = True
+
+        prev_methods = set(getattr(prev_finding, "detection_methods", []) or [])
+        curr_methods = set(getattr(finding, "detection_methods", []) or [])
+        if curr_methods - prev_methods:
+            evidence_changed = True
+
+        if finding.risk_score != prev_finding.risk_score and abs((finding.risk_score or 0) - (prev_finding.risk_score or 0)) >= 15:
+            evidence_changed = True
+
+        prev_risk_factors = set(prev_finding.evidence.get("risk_factors") or [])
+        curr_risk_factors = set(finding.evidence.get("risk_factors") or [])
+        if curr_risk_factors - prev_risk_factors:
+            evidence_changed = True
+
+        if response_changed or evidence_changed:
+            # Do not suppress: changed evidence or altered response action
+            entry["encounter_count"] += 1
+            entry["last_seen"] = now_ts
+            finding.evidence["encounter_count"] = entry["encounter_count"]
+            finding.evidence["first_seen"] = entry["first_seen"]
+            finding.evidence["last_seen"] = now_ts
+            if response_changed:
+                finding.evidence["previous_response_status"] = prev_finding.response_status
+                finding.evidence["response_status_changed"] = True
+            if evidence_changed:
+                finding.evidence["evidence_updated"] = True
+            entry["latest_finding"] = finding
+            return True, finding
+
+        # True repeat polling detection without new evidence
         entry["encounter_count"] += 1
         entry["last_seen"] = now_ts
-
-        # Merge evidence into existing finding
-        prev_finding = entry["latest_finding"]
         prev_finding.timestamp = now_ts
+        # Merge newly presented evidence fields without overwriting established baseline keys
+        for k, v in finding.evidence.items():
+            if k not in prev_finding.evidence:
+                prev_finding.evidence[k] = v
         prev_finding.evidence["encounter_count"] = entry["encounter_count"]
         prev_finding.evidence["last_seen"] = now_ts
-
-        # Append new evidence keys if present
-        for k, v in finding.evidence.items():
-            if k not in prev_finding.evidence or not prev_finding.evidence[k]:
-                prev_finding.evidence[k] = v
-
-        entry["latest_finding"] = prev_finding
         return False, prev_finding
 
     def get_summary(self) -> Dict[str, Any]:

@@ -61,7 +61,7 @@ rule RULE_SCRIPT_OBFUSCATED_ENCODED_01 {
         rationale = "Encoded commands paired with base64 decoding are frequently used to evade command-line auditing"
     strings:
         $ps = "powershell" nocase
-        $enc = /-enc(odedcommand)?/ nocase
+        $enc = /\s-enc(odedcommand)?\b/ nocase
         $b64 = "FromBase64String" nocase
         $hidden = /-w(indowstyle)?\s+hidden/ nocase
     condition:
@@ -71,18 +71,20 @@ rule RULE_SCRIPT_OBFUSCATED_ENCODED_01 {
 rule RULE_SCRIPT_GENERIC_DOWNLOADER_01 {
     meta:
         id = "RULE_SCRIPT_GENERIC_DOWNLOADER_01"
-        version = "2.0.0"
-        description = "Detects standalone IEX DownloadString execution cradles"
-        severity = "Medium"
-        confidence = "0.75"
+        version = "2.1.0"
+        description = "Detects standalone IEX DownloadString cradles over unencrypted HTTP, raw IP URLs, or evasive flags"
+        severity = "High"
+        confidence = "0.82"
         category = "scripts"
-        rationale = "Detects download strings executed via IEX; may match benign package bootstrap scripts"
+        rationale = "Requires unencrypted HTTP, direct IP URL, hidden/encoded flags, or Temp staging to exclude HTTPS package managers like Chocolatey"
     strings:
         $iex = /\bIEX\b|\bInvoke-Expression\b/ nocase
         $dl = "DownloadString" nocase
         $web = "Net.WebClient" nocase
+        $untrusted_url = /http:\/\/|https:\/\/\d{1,3}(\.\d{1,3}){3}/ nocase
+        $evade = /-w(indowstyle)?\s+hidden|-nop(rofile)?\b|-enc(odedcommand)?\b|\\temp\\|%TEMP%/ nocase
     condition:
-        $iex and $dl and $web
+        $iex and $dl and $web and ($untrusted_url or $evade)
 }
 """,
     "pe_files": r"""
@@ -139,13 +141,14 @@ rule RULE_PERSISTENCE_STARTUP_AUTORUN_01 {
         $startup = /Programs\\Startup/ nocase
         $schtasks = /schtasks(\.exe)?\s+\/create/ nocase
 
-        $susp1 = /powershell/ nocase
+        $susp1 = /powershell.*(-w(indowstyle)?\s+hidden|-nop|-enc(odedcommand)?\b|bypass|downloadstring|frombase64string|\biex\b)/ nocase
         $susp2 = /cmd(\.exe)?\s+\/c/ nocase
         $susp3 = /wscript|cscript|mshta|rundll32|regsvr32/ nocase
         $susp4 = /AppData\\Local\\Temp|%TEMP%|%APPDATA%/ nocase
         $susp5 = /-w(indowstyle)?\s+hidden/ nocase
+        $ps_run = /powershell/ nocase
     condition:
-        ($run or $startup or $schtasks) and any of ($susp*)
+        (($run or $startup) and ($ps_run or $susp2 or $susp3 or $susp4 or $susp5)) or ($schtasks and ($susp1 or $susp2 or $susp3 or $susp4 or $susp5))
 }
 """,
     "credentials": r"""
@@ -236,10 +239,10 @@ rule RULE_OFFENSIVE_TOOLING_NAMES_01 {
         category = "tooling"
         rationale = "Known post-exploitation agent and framework process commands"
     strings:
-        $s1 = /\bmimikatz(\.exe)?\b/ nocase
-        $s2 = /\bbloodhound(\.exe)?\b/ nocase
-        $s3 = /\bcobaltstrike(\.exe)?\b/ nocase
-        $s4 = /\bmeterpreter\b/ nocase
+        $s1 = /\bmimikatz\.exe\b|invoke-mimikatz|sekurlsa::/ nocase
+        $s2 = /\bbloodhound\.exe\b|sharphound(\.exe)?|invoke-bloodhound/ nocase
+        $s3 = /\bcobaltstrike\.exe\b|cobaltstrike\s+(beacon|stager|listener)/ nocase
+        $s4 = /\bmeterpreter\b.*(reverse_tcp|reverse_http|reverse_https|stager|payload)/ nocase
     condition:
         any of them
 }
@@ -384,7 +387,7 @@ rule RULE_PROC_SUSPICIOUS_COMMAND_LINE_01 {
         $cobalt = /\bcobaltstrike\b/ nocase
         $meterp = /\bmeterpreter\b/ nocase
         $blood = /\bbloodhound\b/ nocase
-        $ps_hidden = /powershell.*-w(indowstyle)?\s+hidden.*-nop/ nocase
+        $ps_hidden = /powershell.*-w(indowstyle)?\s+hidden.*(\s-enc(odedcommand)?\b|-nop)/ nocase
         $cert_dl = /certutil.*-urlcache.*-f/ nocase
     condition:
         any of them
@@ -426,26 +429,40 @@ class SignatureManager:
 
         self.categories = dict(CATEGORIZED_SIGNATURES)
         self.combined_source = combine_all_signatures(self.categories)
+        self.rules_valid: bool = True
+        self.compile_error: Optional[str] = None
+        self.signature_status: str = "HEALTHY"
+        self.rules_integrity_error: Optional[str] = None
+        self.persistence_error: Optional[str] = None
+        loaded_from_disk = False
 
         # On-disk rule persistence check
-        if os.path.exists(self.signatures_path) and os.path.getsize(self.signatures_path) > 0:
+        if os.path.exists(self.signatures_path):
             try:
+                if os.path.getsize(self.signatures_path) == 0:
+                    raise ValueError(f"Signature file {self.signatures_path} is empty")
                 with open(self.signatures_path, "r", encoding="utf-8") as f:
                     disk_source = f.read()
                 test_compile = yara.compile(source=disk_source)
                 self.combined_source = disk_source
                 self.active_rules = test_compile
+                loaded_from_disk = True
             except Exception as exc:
-                logger.warning("Could not compile disk signatures from %s: %s; using built-in", self.signatures_path, exc)
+                self.rules_valid = False
+                self.compile_error = str(exc)
+                self.signature_status = "INVALID_DISK_RULES_FALLBACK"
+                logger.error("Could not compile disk signatures from %s: %s; falling back to built-in rules", self.signatures_path, exc)
                 self.active_rules = yara.compile(source=self.combined_source)
         else:
             self.active_rules = yara.compile(source=self.combined_source)
-            self._persist_rules_and_manifest(
+            persisted = self._persist_rules_and_manifest(
                 source=self.combined_source,
                 version=self.active_version,
                 provenance="curated_built_in",
                 signing_key=self.signing_key,
             )
+            if not persisted:
+                self.signature_status = "RULE_PERSISTENCE_FAILED"
 
         # Load active version from manifest if present and verify authenticity
         self.manifest_tampered: bool = False
@@ -454,19 +471,45 @@ class SignatureManager:
             try:
                 with open(self.manifest_path, "r", encoding="utf-8") as f:
                     m_data = json.load(f)
-                    if "version" in m_data:
-                        self.active_version = m_data["version"]
-                    stored_sig = m_data.get("manifest_signature")
-                    if self.signing_key and stored_sig:
+                if "version" in m_data:
+                    self.active_version = m_data["version"]
+                stored_sig = m_data.get("manifest_signature")
+                if self.signing_key:
+                    if not stored_sig:
+                        self.manifest_tampered = True
+                        self.manifest_tamper_reason = "SIGNATURE MANIFEST INTEGRITY COMPROMISED: missing manifest_signature"
+                        self.signature_status = "MANIFEST_TAMPERED"
+                        logger.critical(self.manifest_tamper_reason)
+                    else:
                         expected_sig = self._compute_manifest_signature(m_data, key=self.signing_key)
-                        if not hmac.compare_digest(stored_sig, expected_sig):
+                        if not expected_sig or not hmac.compare_digest(stored_sig, expected_sig):
                             self.manifest_tampered = True
                             self.manifest_tamper_reason = "SIGNATURE MANIFEST INTEGRITY COMPROMISED: HMAC mismatch"
+                            self.signature_status = "MANIFEST_TAMPERED"
                             logger.critical(self.manifest_tamper_reason)
-            except Exception as exc:
-                logger.warning("Error reading signature manifest %s: %s", self.manifest_path, exc)
 
-        self.process_rules = yara.compile(source=PROCESS_SIGNATURES)
+                expected_rules_sha = m_data.get("rules_sha256")
+                if loaded_from_disk and self.rules_valid and expected_rules_sha:
+                    actual_sha = hashlib.sha256(self.combined_source.encode("utf-8")).hexdigest().lower()
+                    if not hmac.compare_digest(str(expected_rules_sha).lower(), actual_sha):
+                        self.manifest_tampered = True
+                        self.rules_integrity_error = "SIGNATURE RULES HASH MISMATCH: on-disk rules do not match signed manifest"
+                        self.manifest_tamper_reason = self.manifest_tamper_reason or self.rules_integrity_error
+                        self.signature_status = "RULES_HASH_MISMATCH"
+                        logger.critical(self.rules_integrity_error)
+            except Exception as exc:
+                self.manifest_tampered = True
+                self.manifest_tamper_reason = f"Error reading signature manifest {self.manifest_path}: {exc}"
+                self.signature_status = "MANIFEST_INVALID"
+                logger.warning(self.manifest_tamper_reason)
+
+        try:
+            self.process_rules = yara.compile(source=PROCESS_SIGNATURES)
+        except Exception as exc:
+            self.process_rules = None
+            self.rules_valid = False
+            self.compile_error = f"Process rules compile error: {exc}"
+            self.signature_status = "INVALID_PROCESS_RULES"
         self._rule_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._rebuild_rule_cache()
 
@@ -504,7 +547,7 @@ class SignatureManager:
             # 1. Write rules file atomically
             os.makedirs(os.path.dirname(self.signatures_path), exist_ok=True)
             tmp_rules = f"{self.signatures_path}.tmp"
-            with open(tmp_rules, "w", encoding="utf-8") as f:
+            with open(tmp_rules, "w", encoding="utf-8", newline="\n") as f:
                 f.write(source)
                 f.flush()
                 os.fsync(f.fileno())
@@ -536,8 +579,10 @@ class SignatureManager:
             apply_windows_acl(tmp_manifest, raise_on_failure=False)
             os.replace(tmp_manifest, self.manifest_path)
             apply_windows_acl(self.manifest_path, raise_on_failure=False)
+            self.persistence_error = None
             return True
         except Exception as exc:
+            self.persistence_error = str(exc)
             logger.error("Failed to persist signatures and manifest: %s", exc)
             return False
 
@@ -693,17 +738,20 @@ class SignatureManager:
     def _rebuild_rule_cache(self):
         """Pre-cache metadata dictionary to prevent C-level iterator exhaustion in yara.Rules."""
         self._rule_meta_cache = {}
-        for r in self.active_rules:
-            meta = dict(r.meta or {})
-            self._rule_meta_cache[r.identifier] = {
-                "id": meta.get("id", r.identifier),
-                "version": meta.get("version", self.active_version),
-                "description": meta.get("description", "YARA detection rule"),
-                "severity": meta.get("severity", "High"),
-                "confidence": float(meta.get("confidence", 0.85)),
-                "category": meta.get("category", "generic"),
-                "rationale": meta.get("rationale", ""),
-            }
+        for ruleset in (self.active_rules, getattr(self, "process_rules", None)):
+            if not ruleset:
+                continue
+            for r in ruleset:
+                meta = dict(r.meta or {})
+                self._rule_meta_cache[r.identifier] = {
+                    "id": meta.get("id", r.identifier),
+                    "version": meta.get("version", self.active_version),
+                    "description": meta.get("description", "YARA detection rule"),
+                    "severity": meta.get("severity", "High"),
+                    "confidence": float(meta.get("confidence", 0.85)),
+                    "category": meta.get("category", "generic"),
+                    "rationale": meta.get("rationale", ""),
+                }
 
     def update_rules(
         self,
@@ -719,8 +767,20 @@ class SignatureManager:
         Fails safely: If syntax validation fails, active rules remain UNTOUCHED.
         Preserves prior set in memory and on disk for rollback.
         """
+        if not isinstance(new_source, str) or not new_source.strip():
+            return False, "Rule compilation failed: rule source must be a non-empty string. Active rule set preserved."
+
         try:
             compiled = yara.compile(source=new_source)
+            if category and category in self.categories:
+                candidate_categories = dict(self.categories)
+                candidate_categories[category] = new_source
+                candidate_combined = combine_all_signatures(candidate_categories)
+                compiled_combined = yara.compile(source=candidate_combined)
+            else:
+                candidate_categories = dict(self.categories)
+                candidate_combined = new_source
+                compiled_combined = compiled
         except yara.Error as exc:
             msg = f"Rule compilation failed: {exc}. Active rule set preserved."
             logger.error(msg)
@@ -742,15 +802,9 @@ class SignatureManager:
         except Exception as exc:
             logger.warning("Could not stage backup signature files: %s", exc)
 
-        if category and category in self.categories:
-            self.categories[category] = new_source
-            self.combined_source = combine_all_signatures(self.categories)
-            # Recompile combined
-            self.active_rules = yara.compile(source=self.combined_source)
-        else:
-            self.combined_source = new_source
-            self.active_rules = compiled
-
+        self.categories = candidate_categories
+        self.combined_source = candidate_combined
+        self.active_rules = compiled_combined
         self.active_version = version
         self._rebuild_rule_cache()
 
@@ -770,6 +824,14 @@ class SignatureManager:
             if rolled_back:
                 return False, "Signature persistence failed; previous ruleset restored"
             return False, f"Signature persistence failed and rollback needs review: {rollback_message}"
+
+        self.rules_valid = True
+        self.compile_error = None
+        self.manifest_tampered = False
+        self.manifest_tamper_reason = None
+        self.rules_integrity_error = None
+        self.persistence_error = None
+        self.signature_status = "HEALTHY"
 
         if mon:
             try:
@@ -840,4 +902,28 @@ class SignatureManager:
             "confidence": 0.8,
             "category": "generic",
             "rationale": "Pattern matched active signature set",
+        }
+
+    def get_status(self) -> Dict[str, Any]:
+        """Return signature engine compilation, integrity, and provenance status."""
+        healthy = bool(
+            self.rules_valid
+            and not self.manifest_tampered
+            and not self.rules_integrity_error
+            and not self.persistence_error
+            and self.active_rules is not None
+        )
+        return {
+            "version": self.active_version,
+            "healthy": healthy,
+            "rules_valid": self.rules_valid,
+            "compile_error": self.compile_error,
+            "manifest_tampered": self.manifest_tampered,
+            "manifest_tamper_reason": self.manifest_tamper_reason,
+            "rules_integrity_error": self.rules_integrity_error,
+            "persistence_error": self.persistence_error,
+            "status": self.signature_status if not healthy else "HEALTHY",
+            "rule_count": len(self._rule_meta_cache),
+            "category_count": len(self.categories),
+            "hash_indicator_count": len(self.hash_indicators),
         }

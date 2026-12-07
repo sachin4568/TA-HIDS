@@ -208,6 +208,20 @@ class TestLSTMSequenceDetector(unittest.TestCase):
         self.assertEqual(transitions_anom[0]["from_token"], "PROC_START")
         self.assertEqual(transitions_anom[0]["to_token"], "REG_PERSIST")
 
+        # The recurrent network must be learned and persisted, not just seeded
+        # with random weights plus a transition-count table.
+        self.assertGreater(self.detector.training_metadata["training_loss"], 0)
+        self.assertEqual(self.detector.training_metadata["epochs"], 30)
+        expected_score, _ = self.detector.score_sequence([1, 2, 6])
+        reloaded = LSTMSequenceAnomalyDetector(
+            model_path=self.model_path,
+            threshold=self.detector.threshold,
+            signing_key=b"test_hmac_key_12345",
+        )
+        self.assertTrue(reloaded.is_trained)
+        restored_score, _ = reloaded.score_sequence([1, 2, 6])
+        self.assertAlmostEqual(restored_score, expected_score, places=4)
+
     def test_session_history_and_timeout(self):
         """Session buffer maintains ordered chain per process and resets on timeout."""
         sess_key = "test_pid_4096"

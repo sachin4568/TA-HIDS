@@ -83,6 +83,15 @@ class Finding:
         timestamp: Optional[str] = None,
         host: Optional[str] = None,
         risk_score: Optional[int] = None,
+        # Provenance and pipeline fields
+        detection_methods: Optional[List[str]] = None,
+        detection_source: Optional[str] = None,
+        rule_or_model_version: Optional[str] = None,
+        sha256: Optional[str] = None,
+        action_result: Optional[str] = None,
+        acknowledged: bool = False,
+        acknowledged_at: Optional[str] = None,
+        acknowledged_by: Optional[str] = None,
         # Backward-compatible fields
         process_name: Optional[str] = None,
         pid: Optional[int] = None,
@@ -115,14 +124,14 @@ class Finding:
             except (ValueError, TypeError):
                 self.confidence = 0.5
 
-        self.rule_or_detector_version = str(rule_or_detector_version)
+        self.rule_or_detector_version = str(rule_or_model_version or rule_or_detector_version)
+        self.rule_or_model_version = self.rule_or_detector_version
         self.response_status = response_status if response_status in RESPONSE_STATUSES else "detected_only"
 
         # Evidence dictionary
         self.evidence: Dict[str, Any] = dict(evidence or {})
 
         # Visibility / Data availability tracking
-        # Records whether data was AVAILABLE or UNAVAILABLE:REASON so missing visibility is never mistaken for benign
         self.data_availability: Dict[str, str] = dict(data_availability or {})
 
         # Calculated risk score (0 - 100)
@@ -143,11 +152,37 @@ class Finding:
         self.process_name = process_name or self.evidence.get("process_name") or ""
         self.pid = pid if pid is not None else self.evidence.get("pid")
         self.parent_pid = parent_pid if parent_pid is not None else self.evidence.get("parent_pid")
-        self.process_path = process_path or self.evidence.get("process_path") or ""
+        self.process_path = process_path or self.evidence.get("process_path") or self.evidence.get("path") or ""
         self.command_line = command_line or self.evidence.get("command_line") or ""
-        self.yara_rules = list(yara_rules or self.evidence.get("yara_rules") or [])
+        self.yara_rules = list(yara_rules or self.evidence.get("yara_rules") or self.evidence.get("matched_yara_rules") or [])
         self.action_taken = action_taken or self._map_response_status_to_action(self.response_status)
         self.alert_type = alert_type or self._map_source_to_alert_type(self.source)
+
+        # SHA-256 derivation
+        self.sha256 = sha256 or self.evidence.get("sha256") or self.evidence.get("file_hash") or None
+
+        # Action result derivation
+        self.action_result = action_result or self.action_taken or self._map_response_status_to_action(self.response_status)
+
+        # Acknowledgement state
+        self.acknowledged = bool(acknowledged)
+        self.acknowledged_at = acknowledged_at
+        self.acknowledged_by = acknowledged_by
+
+        # Detection methods & provenance determination
+        if detection_methods:
+            self.detection_methods = list(detection_methods)
+        else:
+            self.detection_methods = self._infer_detection_methods()
+
+        if detection_source:
+            self.detection_source = detection_source
+        elif self.source == "correlated" or (self.detection_methods and len(self.detection_methods) > 1):
+            self.detection_source = "correlated"
+        elif self.detection_methods:
+            self.detection_source = self.detection_methods[0]
+        else:
+            self.detection_source = "unknown"
 
         # Merge backward details
         merged_details = dict(details or {})
@@ -158,7 +193,65 @@ class Finding:
         merged_details.setdefault("rule_or_detector_version", self.rule_or_detector_version)
         merged_details.setdefault("confidence", self.confidence)
         merged_details.setdefault("response_status", self.response_status)
+        merged_details.setdefault("detection_methods", self.detection_methods)
+        merged_details.setdefault("detection_source", self.detection_source)
+        merged_details.setdefault("action_result", self.action_result)
         self.details = merged_details
+
+    def _infer_detection_methods(self) -> List[str]:
+        """Infer detection methods from non-empty evidence and rule metadata, or report unknown."""
+        methods: List[str] = []
+        rule_ver = self.rule_or_detector_version.lower()
+        ev = self.evidence
+
+        if self.yara_rules or "yara:" in rule_ver or bool(ev.get("matched_yara_rules")):
+            methods.append("yara")
+        if bool(ev.get("hash_ioc")) or "ioc:" in rule_ver or "known malicious hash" in self.message.lower():
+            methods.append("hash_ioc")
+        if (
+            "isolation_forest" in rule_ver
+            or ev.get("model") == "isolation_forest"
+            or "isolation forest" in self.message.lower()
+        ):
+            methods.append("isolation_forest")
+        if (
+            "lstm" in rule_ver
+            or ev.get("model") == "lstm_sequence"
+            or "lstm" in self.message.lower()
+        ):
+            methods.append("lstm")
+
+        non_sig_risk_factors = [
+            rf for rf in (ev.get("risk_factors") or [])
+            if str(rf).strip().lower() not in ("", "malicious signature", "known malicious hash")
+        ]
+        apk_obj = ev.get("apk")
+        apk_flagged = isinstance(apk_obj, dict) and (apk_obj.get("risk_score", 0) or 0) > 0
+        if (
+            bool(ev.get("zero_day"))
+            or bool(ev.get("indicators"))
+            or bool(non_sig_risk_factors)
+            or apk_flagged
+            or "detector:process_zero_day" in rule_ver
+            or "detector:file_indicator" in rule_ver
+            or "detector:ransomware_burst" in rule_ver
+            or "detector:persistence" in rule_ver
+            or "detector:ancestry" in rule_ver
+            or self.source == "behavior"
+            or "zero-day" in self.message.lower()
+            or "heuristic" in self.message.lower()
+        ):
+            if "heuristic" not in methods:
+                methods.append("heuristic")
+        if self.source == "integrity" or "integrity:" in rule_ver:
+            if "integrity" not in methods:
+                methods.append("integrity")
+
+        # Corroborated check: if 2 or more independent sources contributed
+        if len(methods) >= 2:
+            methods.append("correlated")
+
+        return methods if methods else ["unknown"]
 
     @staticmethod
     def _map_response_status_to_action(status: str) -> str:
@@ -190,22 +283,33 @@ class Finding:
         """Return canonical dictionary representation of the finding."""
         return {
             "finding_id": self.finding_id,
+            "event_id": self.finding_id,
             "timestamp": self.timestamp,
+            "timestamp_utc": self.timestamp,
             "host": self.host,
             "source": self.source,
+            "detection_source": self.detection_source,
+            "detection_methods": self.detection_methods,
             "severity": self.severity,
             "confidence": self.confidence,
             "rule_or_detector_version": self.rule_or_detector_version,
+            "rule_or_model_version": self.rule_or_model_version,
             "response_status": self.response_status,
+            "action_result": self.action_result,
             "message": self.message,
             "risk_score": self.risk_score,
+            "sha256": self.sha256,
             "evidence": self.evidence,
             "data_availability": self.data_availability,
+            "acknowledged": self.acknowledged,
+            "acknowledged_at": self.acknowledged_at,
+            "acknowledged_by": self.acknowledged_by,
             # Backward-compatible fields
             "process_name": self.process_name,
             "pid": self.pid,
             "parent_pid": self.parent_pid,
             "process_path": self.process_path,
+            "file_path": self.process_path,
             "command_line": self.command_line,
             "yara_rules": self.yara_rules,
             "action_taken": self.action_taken,
@@ -239,18 +343,26 @@ class Finding:
             message=data.get("message", ""),
             severity=data.get("severity", "Medium"),
             confidence=data.get("confidence", 0.8),
-            rule_or_detector_version=data.get("rule_or_detector_version", "detector:generic@1.0.0"),
+            rule_or_detector_version=data.get("rule_or_model_version") or data.get("rule_or_detector_version", "detector:generic@1.0.0"),
+            rule_or_model_version=data.get("rule_or_model_version"),
             response_status=data.get("response_status", "detected_only"),
             evidence=data.get("evidence"),
             data_availability=data.get("data_availability"),
-            finding_id=data.get("finding_id"),
-            timestamp=data.get("timestamp"),
+            finding_id=data.get("finding_id") or data.get("event_id"),
+            timestamp=data.get("timestamp") or data.get("timestamp_utc"),
             host=data.get("host"),
             risk_score=data.get("risk_score"),
+            detection_methods=data.get("detection_methods"),
+            detection_source=data.get("detection_source"),
+            sha256=data.get("sha256"),
+            action_result=data.get("action_result"),
+            acknowledged=bool(data.get("acknowledged", False)),
+            acknowledged_at=data.get("acknowledged_at"),
+            acknowledged_by=data.get("acknowledged_by"),
             process_name=data.get("process_name"),
             pid=data.get("pid"),
             parent_pid=data.get("parent_pid"),
-            process_path=data.get("process_path"),
+            process_path=data.get("process_path") or data.get("file_path"),
             command_line=data.get("command_line"),
             yara_rules=data.get("yara_rules"),
             action_taken=data.get("action_taken"),

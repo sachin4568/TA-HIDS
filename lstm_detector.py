@@ -86,6 +86,7 @@ class LSTMSequenceAnomalyDetector:
     DEFAULT_THRESHOLD = 0.70
     EMBEDDING_DIM = 16
     HIDDEN_DIM = 32
+    MAX_TRACKED_SESSIONS = 2000
 
     def __init__(
         self,
@@ -96,29 +97,30 @@ class LSTMSequenceAnomalyDetector:
     ):
         self.model_path = model_path
         self.meta_path = f"{os.path.splitext(model_path)[0]}_meta.json"
-        self.threshold = threshold
-        self.session_timeout_seconds = session_timeout_seconds
+        if not math.isfinite(float(threshold)) or not (0.0 < float(threshold) < 1.0):
+            raise ValueError(f"Invalid LSTM threshold: {threshold}")
+        self.threshold = float(threshold)
+        self._explicit_threshold = (float(threshold) != self.DEFAULT_THRESHOLD)
+        self.session_timeout_seconds = max(0.1, float(session_timeout_seconds))
         self.signing_key = signing_key
 
         self.vocab = LSTMSequenceFeatureExtractor.EVENT_VOCAB
         self.vocab_size = len(self.vocab)
 
-        # Model weights
-        np.random.seed(42)
-        self.embeddings = np.random.normal(0, 0.1, (self.vocab_size, self.EMBEDDING_DIM)).astype(np.float32)
-        self.cell = NumpyLSTMCell(input_dim=self.EMBEDDING_DIM, hidden_dim=self.HIDDEN_DIM)
-        self.W_out = np.random.normal(0, 0.1, (self.vocab_size, self.HIDDEN_DIM)).astype(np.float32)
-        self.b_out = np.zeros(self.vocab_size, dtype=np.float32)
+        self._initialize_network()
 
         # Learned benign transition matrix for quick prior checks
-        self.transition_counts = np.ones((self.vocab_size, self.vocab_size), dtype=np.float32)
+        self.transition_counts = np.full((self.vocab_size, self.vocab_size), 0.25, dtype=np.float32)
         self.is_trained: bool = False
+        self.is_tampered: bool = False
+        self.status: str = "UNTRAINED_MODEL"
         self.training_metadata: Dict[str, Any] = {}
+        self.recent_scores: List[float] = []
 
-        # Session tracking: session_id -> List[Tuple[token_id, timestamp]]
+        # Bounded session tracking: session_id -> List[Tuple[token_id, timestamp]]
         self.sessions: Dict[str, List[Tuple[int, float]]] = {}
 
-        if os.path.exists(self.model_path) and os.path.exists(self.meta_path):
+        if os.path.exists(self.model_path) or os.path.exists(self.meta_path):
             self.load_model()
 
     def train(
@@ -126,56 +128,170 @@ class LSTMSequenceAnomalyDetector:
         training_sequences: List[List[Dict[str, Any]]],
         signing_key: Optional[bytes] = None,
     ) -> Dict[str, Any]:
-        """
-        Train the sequence model on benign execution sequences.
-        Builds transition likelihoods and fits recurrence parameters.
-        """
-        total_transitions = 0
-        clean_seqs = 0
+        """Fit next-event prediction on analyst-reviewed benign workflows using truncated BPTT."""
+        if not isinstance(training_sequences, list):
+            raise ValueError("training_sequences must be a list of event sequences")
 
+        token_sequences = []
+        rejected_poisoned = 0
+        rejected_malformed = 0
+        max_len = LSTMSequenceFeatureExtractor.MAX_SEQ_LENGTH
         for seq in training_sequences:
-            if not seq or len(seq) < 2:
-                continue
-            # Rejection policy: do not train on sequences with flagged alerts
-            if any(ev.get("risk_score", 0) > 30 for ev in seq):
+            if not isinstance(seq, list) or len(seq) < 2 or any(not isinstance(ev, dict) for ev in seq):
+                rejected_malformed += 1
                 continue
 
-            token_ids = [LSTMSequenceFeatureExtractor.token_to_id(LSTMSequenceFeatureExtractor.classify_event(ev)) for ev in seq]
+            is_poisoned = False
+            for ev in seq:
+                try:
+                    risk_val = float(ev.get("risk_score", 0) or 0)
+                except (TypeError, ValueError):
+                    rejected_malformed += 1
+                    is_poisoned = True
+                    break
+                label_str = str(ev.get("label") or "").strip().lower()
+                if (
+                    not math.isfinite(risk_val)
+                    or risk_val > 30
+                    or ev.get("has_alert")
+                    or ev.get("is_attack")
+                    or ev.get("malicious")
+                    or label_str in ("malicious", "attack", "anomaly")
+                    or ev.get("analyst_reviewed") is False
+                ):
+                    is_poisoned = True
+                    rejected_poisoned += 1
+                    break
+            if is_poisoned:
+                continue
 
-            for i in range(len(token_ids) - 1):
-                from_id = token_ids[i]
-                to_id = token_ids[i + 1]
-                self.transition_counts[from_id, to_id] += 1.0
+            tokens = [
+                LSTMSequenceFeatureExtractor.token_to_id(LSTMSequenceFeatureExtractor.classify_event(ev))
+                for ev in seq[-max_len:]
+            ]
+            if len(tokens) >= 2:
+                token_sequences.append(tokens)
+        if not token_sequences:
+            raise ValueError(
+                f"No clean sequences available for LSTM training "
+                f"(rejected {rejected_poisoned} poisoned, {rejected_malformed} malformed)"
+            )
+
+        self._initialize_network()
+        self.transition_counts = np.full((self.vocab_size, self.vocab_size), 0.25, dtype=np.float32)
+        total_transitions = 0
+        for tokens in token_sequences:
+            for current, following in zip(tokens[:-1], tokens[1:]):
+                self.transition_counts[current, following] += 1.0
                 total_transitions += 1
 
-            clean_seqs += 1
+        epochs, learning_rate = 30, 0.035
+        final_loss = 0.0
+        for _ in range(epochs):
+            epoch_loss = 0.0
+            for tokens in token_sequences:
+                h = np.zeros(self.HIDDEN_DIM, dtype=np.float32)
+                c = np.zeros(self.HIDDEN_DIM, dtype=np.float32)
+                caches = []
+                for current, target in zip(tokens[:-1], tokens[1:]):
+                    x = self.embeddings[current].copy()
+                    h_prev, c_prev = h.copy(), c.copy()
+                    gates = self.cell.W @ x.reshape(-1, 1) + self.cell.U @ h_prev.reshape(-1, 1) + self.cell.b
+                    size = self.HIDDEN_DIM
+                    f = sigmoid(gates[:size])
+                    i = sigmoid(gates[size:2 * size])
+                    g = np.tanh(gates[2 * size:3 * size])
+                    o = sigmoid(gates[3 * size:])
+                    c_col = f * c_prev.reshape(-1, 1) + i * g
+                    h_col = o * np.tanh(c_col)
+                    h, c = h_col.ravel(), c_col.ravel()
+                    probs = softmax(self.W_out @ h + self.b_out)
+                    epoch_loss -= float(np.log(max(float(probs[target]), 1e-9)))
+                    caches.append((current, target, x, h_prev, c_prev, f, i, g, o, c, h, probs))
 
-        if clean_seqs == 0:
-            raise ValueError("No clean sequences available for LSTM training")
+                grad_wout, grad_bout = np.zeros_like(self.W_out), np.zeros_like(self.b_out)
+                grad_w, grad_u, grad_b = np.zeros_like(self.cell.W), np.zeros_like(self.cell.U), np.zeros_like(self.cell.b)
+                grad_embeddings = np.zeros_like(self.embeddings)
+                dh_next = np.zeros(self.HIDDEN_DIM, dtype=np.float32)
+                dc_next = np.zeros(self.HIDDEN_DIM, dtype=np.float32)
+                for current, target, x, h_prev, c_prev, f, i, g, o, c_now, h_now, probs in reversed(caches):
+                    dy = probs.copy()
+                    dy[target] -= 1.0
+                    grad_wout += np.outer(dy, h_now)
+                    grad_bout += dy
+                    dh = self.W_out.T @ dy + dh_next
+                    f, i, g, o = (v.reshape(-1, 1) for v in (f, i, g, o))
+                    tanh_c = np.tanh(c_now).reshape(-1, 1)
+                    dc = dc_next.reshape(-1, 1) + dh.reshape(-1, 1) * o * (1.0 - tanh_c * tanh_c)
+                    do = dh.reshape(-1, 1) * tanh_c * o * (1.0 - o)
+                    df = dc * c_prev.reshape(-1, 1) * f * (1.0 - f)
+                    di = dc * g * i * (1.0 - i)
+                    dg = dc * i * (1.0 - g * g)
+                    d_gates = np.vstack((df, di, dg, do))
+                    grad_w += d_gates @ x.reshape(1, -1)
+                    grad_u += d_gates @ h_prev.reshape(1, -1)
+                    grad_b += d_gates
+                    grad_embeddings[current] += (self.cell.W.T @ d_gates).ravel()
+                    dh_next = (self.cell.U.T @ d_gates).ravel()
+                    dc_next = (dc * f).ravel()
+
+                steps = max(1, len(caches))
+                gradients = (grad_wout, grad_bout, grad_w, grad_u, grad_b, grad_embeddings)
+                norm = float(np.sqrt(sum(float(np.sum(gv * gv)) for gv in gradients)))
+                scale = min(1.0, 5.0 / max(norm, 1e-8)) / steps
+                self.W_out -= learning_rate * grad_wout * scale
+                self.b_out -= learning_rate * grad_bout * scale
+                self.cell.W -= learning_rate * grad_w * scale
+                self.cell.U -= learning_rate * grad_u * scale
+                self.cell.b -= learning_rate * grad_b * scale
+                self.embeddings -= learning_rate * grad_embeddings * scale
+            final_loss = epoch_loss / max(1, total_transitions)
+
+        for arr in (self.embeddings, self.cell.W, self.cell.U, self.cell.b, self.W_out, self.b_out):
+            if not np.all(np.isfinite(arr)):
+                raise ValueError("LSTM training produced non-finite weights")
 
         self.is_trained = True
+        self.is_tampered = False
+        self.status = "TRAINED_AND_VERIFIED"
         key = signing_key or self.signing_key
-
         self.training_metadata = {
             "model_version": self.MODEL_VERSION,
             "trained_at": get_utc_iso_timestamp(),
-            "sequences_trained": clean_seqs,
+            "sequences_trained": len(token_sequences),
+            "rejected_poisoned_sequences": rejected_poisoned,
+            "rejected_malformed_sequences": rejected_malformed,
             "transitions_observed": total_transitions,
+            "epochs": epochs,
+            "training_loss": round(final_loss, 6),
             "threshold": self.threshold,
             "hidden_dim": self.HIDDEN_DIM,
             "embedding_dim": self.EMBEDDING_DIM,
+            "vocab": self.vocab,
         }
-
         self.save_model(key)
-        logger.info("LSTM sequence model trained on %d sequences (%d transitions)", clean_seqs, total_transitions)
+        logger.info("LSTM trained on %d benign sequences (%d transitions, loss %.4f)", len(token_sequences), total_transitions, final_loss)
         return self.training_metadata
+
+    def _initialize_network(self):
+        """Initialize embeddings and trainable recurrent and output weights deterministically."""
+        prior_state = np.random.get_state()
+        try:
+            np.random.seed(42)
+            self.embeddings = np.random.normal(0, 0.1, (self.vocab_size, self.EMBEDDING_DIM)).astype(np.float32)
+            self.cell = NumpyLSTMCell(input_dim=self.EMBEDDING_DIM, hidden_dim=self.HIDDEN_DIM)
+            self.W_out = np.random.normal(0, 0.1, (self.vocab_size, self.HIDDEN_DIM)).astype(np.float32)
+            self.b_out = np.zeros(self.vocab_size, dtype=np.float32)
+        finally:
+            np.random.set_state(prior_state)
 
     def score_sequence(self, token_ids: List[int]) -> Tuple[float, List[Dict[str, Any]]]:
         """
-        Compute sequence anomaly score using negative log-likelihood (NLL) of transitions.
+        Compute sequence anomaly score using negative log-likelihood (NLL) of transitions
+        predicted by the trained recurrent LSTM weights and empirical transition priors.
         Returns: (normalized_score [0.0, 1.0], unexpected_transitions_list).
         """
-        if len(token_ids) < 2:
+        if not self.is_trained or getattr(self, "is_tampered", False) or len(token_ids) < 2:
             return 0.0, []
 
         h = np.zeros(self.HIDDEN_DIM, dtype=np.float32)
@@ -191,11 +307,11 @@ class LSTMSequenceAnomalyDetector:
             curr_token = token_ids[t]
             next_token = token_ids[t + 1]
 
-            # Forward pass through cell
+            # Forward pass through trained LSTM cell
             x_t = self.embeddings[curr_token]
             h, c = self.cell.forward(x_t, h, c)
 
-            # Next token probability distribution
+            # Next token probability distribution from trained output head
             logits = np.dot(self.W_out, h) + self.b_out
             pred_probs = softmax(logits)
 
@@ -207,14 +323,15 @@ class LSTMSequenceAnomalyDetector:
             nll = -math.log(combined_prob)
             total_nll += nll
 
-            # Flag rare transitions (probability < 10% or empirical probability < 5%)
-            if combined_prob < 0.10 or emp_prob < 0.05:
+            # Flag unexpected transitions where combined or recurrent prediction probability is very low
+            if combined_prob < 0.10 or lstm_prob < 0.05:
                 curr_name = LSTMSequenceFeatureExtractor.id_to_token(curr_token)
                 next_name = LSTMSequenceFeatureExtractor.id_to_token(next_token)
                 unexpected_transitions.append({
                     "from_token": curr_name,
                     "to_token": next_name,
                     "transition_probability": round(combined_prob, 4),
+                    "lstm_probability": round(lstm_prob, 4),
                     "step": t + 1,
                 })
 
@@ -225,6 +342,22 @@ class LSTMSequenceAnomalyDetector:
             normalized_score = max(normalized_score, 0.75)
         return round(normalized_score, 4), unexpected_transitions
 
+    def _prune_sessions(self, now: float, reserve_slot: bool = False):
+        """Expire timed-out sessions and bound tracked session count to prevent unbounded memory growth."""
+        expired = [
+            sid for sid, hist in self.sessions.items()
+            if not hist or (now - hist[-1][1] > self.session_timeout_seconds)
+        ]
+        for sid in expired:
+            self.sessions.pop(sid, None)
+        max_allowed = self.MAX_TRACKED_SESSIONS - (1 if reserve_slot else 0)
+        if len(self.sessions) > max_allowed:
+            # Evict oldest sessions by last activity timestamp
+            sorted_sids = sorted(self.sessions.items(), key=lambda kv: kv[1][-1][1] if kv[1] else 0.0)
+            to_drop = len(self.sessions) - max_allowed
+            for sid, _ in sorted_sids[:to_drop]:
+                self.sessions.pop(sid, None)
+
     def record_and_score_event(self, session_key: str, raw_event: Dict[str, Any]) -> Dict[str, Any]:
         """
         Update the session event history with a new event and compute sequence anomaly score.
@@ -233,7 +366,9 @@ class LSTMSequenceAnomalyDetector:
         token_id = LSTMSequenceFeatureExtractor.token_to_id(token_name)
         now = time.time()
 
-        # Clean expired sessions or reset if timeout
+        self._prune_sessions(now, reserve_slot=session_key not in self.sessions)
+
+        # Clean expired session or reset if timeout
         history = self.sessions.get(session_key, [])
         if history and (now - history[-1][1] > self.session_timeout_seconds):
             history = []
@@ -246,7 +381,7 @@ class LSTMSequenceAnomalyDetector:
         self.sessions[session_key] = history
         token_seq = [t[0] for t in history]
 
-        if not self.is_trained or len(token_seq) < 2:
+        if not self.is_trained or getattr(self, "is_tampered", False):
             return {
                 "score": 0.0,
                 "is_anomaly": False,
@@ -254,6 +389,24 @@ class LSTMSequenceAnomalyDetector:
                 "sequence_tokens": [LSTMSequenceFeatureExtractor.id_to_token(t) for t in token_seq],
                 "unexpected_transitions": [],
                 "model_version": self.MODEL_VERSION,
+                "trained": False,
+                "tampered": getattr(self, "is_tampered", False),
+                "status": "TAMPERED_OR_UNAVAILABLE" if getattr(self, "is_tampered", False) else self.status,
+                "degraded": True,
+            }
+
+        if len(token_seq) < 2:
+            return {
+                "score": 0.0,
+                "is_anomaly": False,
+                "threshold": self.threshold,
+                "sequence_tokens": [LSTMSequenceFeatureExtractor.id_to_token(t) for t in token_seq],
+                "unexpected_transitions": [],
+                "model_version": self.MODEL_VERSION,
+                "trained": True,
+                "tampered": False,
+                "status": "INSUFFICIENT_SEQUENCE_LENGTH",
+                "degraded": False,
             }
 
         start_infer = time.perf_counter()
@@ -261,6 +414,10 @@ class LSTMSequenceAnomalyDetector:
         infer_latency_ms = (time.perf_counter() - start_infer) * 1000.0
 
         is_anomaly = score >= self.threshold
+
+        self.recent_scores.append(round(score, 4))
+        if len(self.recent_scores) > 200:
+            self.recent_scores = self.recent_scores[-200:]
 
         return {
             "score": score,
@@ -270,12 +427,24 @@ class LSTMSequenceAnomalyDetector:
             "unexpected_transitions": rare_transitions,
             "inference_latency_ms": round(infer_latency_ms, 2),
             "model_version": self.MODEL_VERSION,
+            "trained": self.is_trained,
+            "tampered": self.is_tampered,
+            "status": self.status,
+            "degraded": False,
         }
 
     def save_model(self, signing_key: Optional[bytes] = None):
         """Save model parameters and signed metadata."""
         meta_to_write = dict(self.training_metadata)
         meta_to_write["transition_counts"] = self.transition_counts.tolist()
+        meta_to_write["network"] = {
+            "embeddings": self.embeddings.tolist(),
+            "cell_w": self.cell.W.tolist(),
+            "cell_u": self.cell.U.tolist(),
+            "cell_b": self.cell.b.tolist(),
+            "output_w": self.W_out.tolist(),
+            "output_b": self.b_out.tolist(),
+        }
 
         canon = json.dumps(meta_to_write, sort_keys=True).encode("utf-8")
         key = signing_key or self.signing_key or b"HIDS_ML_DEFAULT_LOCAL_KEY"
@@ -290,32 +459,159 @@ class LSTMSequenceAnomalyDetector:
             "vocab_size": self.vocab_size,
             "hidden_dim": self.HIDDEN_DIM,
             "embedding_dim": self.EMBEDDING_DIM,
+            "trained": self.is_trained,
         }
         with open(self.model_path, "w", encoding="utf-8") as f:
             json.dump(model_payload, f, indent=2)
 
     def load_model(self) -> bool:
-        """Load model parameters and verify HMAC signature."""
+        """Load model parameters and verify HMAC signature, weight shapes, values, and training provenance."""
         try:
+            if not os.path.exists(self.meta_path) and not os.path.exists(self.model_path):
+                self.is_trained = False
+                self.is_tampered = False
+                self.status = "UNTRAINED_MODEL"
+                return False
+            if not os.path.exists(self.meta_path) or not os.path.exists(self.model_path):
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "INCOMPLETE_MODEL_ARTIFACTS"
+                return False
+
             with open(self.meta_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
+            if not isinstance(meta, dict):
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "CORRUPT_MODEL_METADATA"
+                return False
 
             stored_sig = meta.pop("hmac_signature", None)
             key = self.signing_key or b"HIDS_ML_DEFAULT_LOCAL_KEY"
+            if not stored_sig:
+                logger.critical("LSTM model has no authenticity signature: %s", self.meta_path)
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "TAMPERED_MODEL"
+                return False
+            canon = json.dumps(meta, sort_keys=True).encode("utf-8")
+            expected = hmac.new(key, canon, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(stored_sig, expected):
+                logger.critical("LSTM MODEL SIGNATURE TAMPERED: %s", self.meta_path)
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "TAMPERED_MODEL"
+                return False
 
-            if stored_sig:
-                canon = json.dumps(meta, sort_keys=True).encode("utf-8")
-                expected = hmac.new(key, canon, hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(stored_sig, expected):
-                    logger.critical("LSTM MODEL SIGNATURE TAMPERED: %s", self.meta_path)
+            with open(self.model_path, "r", encoding="utf-8") as f:
+                descriptor = json.load(f)
+            if (
+                not isinstance(descriptor, dict)
+                or descriptor.get("model_version") != self.MODEL_VERSION
+                or descriptor.get("vocab_size") != self.vocab_size
+                or descriptor.get("hidden_dim") != self.HIDDEN_DIM
+                or descriptor.get("embedding_dim") != self.EMBEDDING_DIM
+                or descriptor.get("trained") is not True
+                or meta.get("model_version") != self.MODEL_VERSION
+                or meta.get("hidden_dim") != self.HIDDEN_DIM
+                or meta.get("embedding_dim") != self.EMBEDDING_DIM
+                or int(meta.get("epochs", 0) or 0) <= 0
+                or int(meta.get("sequences_trained", 0) or 0) <= 0
+            ):
+                logger.error("LSTM model descriptor is incompatible or is not trained")
+                self.is_trained = False
+                self.is_tampered = False
+                self.status = "INCOMPATIBLE_DESCRIPTOR"
+                return False
+            network = meta.pop("network", None)
+            if not isinstance(network, dict) or meta.get("vocab") != self.vocab:
+                logger.error("LSTM model is missing trained weights or has an incompatible vocabulary")
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "MISSING_WEIGHTS"
+                return False
+            weights = {
+                "embeddings": (network.get("embeddings"), (self.vocab_size, self.EMBEDDING_DIM)),
+                "cell_w": (network.get("cell_w"), self.cell.W.shape),
+                "cell_u": (network.get("cell_u"), self.cell.U.shape),
+                "cell_b": (network.get("cell_b"), self.cell.b.shape),
+                "output_w": (network.get("output_w"), self.W_out.shape),
+                "output_b": (network.get("output_b"), self.b_out.shape),
+            }
+            loaded = {}
+            for name, (raw, shape) in weights.items():
+                arr = np.asarray(raw, dtype=np.float32)
+                if arr.shape != shape or not np.all(np.isfinite(arr)):
+                    logger.error("Invalid LSTM model weight shape/value: %s", name)
+                    self.is_trained = False
+                    self.is_tampered = True
+                    self.status = "INVALID_WEIGHT_VALUES"
                     return False
-
+                loaded[name] = arr
+            counts = np.asarray(meta.get("transition_counts"), dtype=np.float32)
+            if counts.shape != (self.vocab_size, self.vocab_size) or not np.all(np.isfinite(counts)) or np.any(counts < 0):
+                logger.error("Invalid LSTM transition model")
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "INVALID_TRANSITION_COUNTS"
+                return False
+            threshold = float(meta.get("threshold", self.DEFAULT_THRESHOLD))
+            if not math.isfinite(threshold) or not 0.0 < threshold < 1.0:
+                logger.error("Invalid LSTM anomaly threshold")
+                self.is_trained = False
+                self.is_tampered = True
+                self.status = "INVALID_THRESHOLD"
+                return False
+            self.embeddings = loaded["embeddings"]
+            self.cell.W, self.cell.U, self.cell.b = loaded["cell_w"], loaded["cell_u"], loaded["cell_b"]
+            self.W_out, self.b_out = loaded["output_w"], loaded["output_b"]
+            self.transition_counts = counts
             self.training_metadata = meta
-            self.threshold = meta.get("threshold", self.DEFAULT_THRESHOLD)
-            if "transition_counts" in meta:
-                self.transition_counts = np.array(meta["transition_counts"], dtype=np.float32)
+            if not getattr(self, "_explicit_threshold", False):
+                self.threshold = threshold
             self.is_trained = True
+            self.is_tampered = False
+            self.status = "TRAINED_AND_VERIFIED"
             return True
         except Exception as exc:
             logger.warning("Could not load LSTM sequence model: %s", exc)
+            self.is_trained = False
+            self.is_tampered = True
+            self.status = f"CORRUPT_OR_INVALID_MODEL: {exc}"
             return False
+
+    def get_drift_stats(self) -> Dict[str, Any]:
+        """Return running drift indicators and calibration metrics for sequences."""
+        count = len(self.recent_scores)
+        if count == 0:
+            return {
+                "evaluated_sequences": 0,
+                "rolling_mean_score": 0.0,
+                "rolling_outlier_rate": 0.0,
+                "drift_detected": False,
+                "status": "AWAITING_SAMPLES",
+            }
+        mean_score = float(np.mean(self.recent_scores))
+        outliers = sum(1 for s in self.recent_scores if s >= self.threshold)
+        outlier_rate = outliers / count
+        drift_detected = bool(count >= 20 and outlier_rate > 0.25)
+        return {
+            "evaluated_sequences": count,
+            "rolling_mean_score": round(mean_score, 4),
+            "rolling_outlier_rate": round(outlier_rate, 4),
+            "drift_detected": drift_detected,
+            "status": "DRIFT_ALERT" if drift_detected else "STABLE",
+        }
+
+    def get_model_status(self) -> Dict[str, Any]:
+        """Report comprehensive operational and calibration status."""
+        return {
+            "trained": self.is_trained,
+            "tampered": getattr(self, "is_tampered", False),
+            "status": getattr(self, "status", "UNTRAINED"),
+            "model_version": self.MODEL_VERSION,
+            "last_trained_time": self.training_metadata.get("trained_at"),
+            "sample_count": self.training_metadata.get("sequences_trained", 0),
+            "threshold": self.threshold,
+            "drift": self.get_drift_stats(),
+        }

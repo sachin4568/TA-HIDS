@@ -1,10 +1,10 @@
 {
   "checkpoint": {
-    "prev_hash": "18d53dfde442b54fd06f09a961fb3343ce9e46ef00a9c6dc89934faaa9b59951",
-    "record_count": 26831,
-    "record_hash": "37b35233c31ab45eeae195e50258f3f2a35f7125c33314713934bbedf8bf9095",
-    "sequence": 26830,
-    "timestamp": "2026-11-28T10:09:02.820139Z"
+    "prev_hash": "dc7165e28e735c35035e5750500e339a8df9b89697649ee6b97059b3626b1c38",
+    "record_count": 26856,
+    "record_hash": "406d5847542af71620adc11061601a80120b9c86247b31a440641b84a0df64c3",
+    "sequence": 26855,
+    "timestamp": "2026-11-28T17:29:56.414455Z"
   },
-  "signature": "fe53a6f92ebcc1000b9214939935d65ef782c2b356ac7dbb624a9519fa1fd002"
+  "signature": "1fa2908a696f29e74870a963b3041ae86de9d3ed69f1b7c51d95d3e55bcc3ae6"
 }

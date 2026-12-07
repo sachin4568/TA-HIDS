@@ -115,7 +115,9 @@ class TestReadinessDiagnosticsCore(unittest.TestCase):
         with patch.object(self.test_hids, '_check_admin_elevation', return_value=(True, True)), \
              patch.object(self.test_hids.telemetry_collector, 'get_status', return_value={'status': 'ACTIVE', 'channel': 'sysmon'}), \
              patch.object(self.test_hids.ml_pipeline.if_detector, 'is_trained', True), \
+             patch.object(self.test_hids.ml_pipeline.if_detector, 'is_tampered', False), \
              patch.object(self.test_hids.ml_pipeline.lstm_detector, 'is_trained', True), \
+             patch.object(self.test_hids.ml_pipeline.lstm_detector, 'is_tampered', False), \
              patch.object(self.test_hids.internal_integrity, 'is_sealed', True), \
              patch.object(self.test_hids.internal_integrity, 'seal_tampered', False), \
              patch.object(self.test_hids.audit_ledger, 'is_operational', return_value=True), \
@@ -465,6 +467,136 @@ class TestUIPhase5TemplateAndDOM(unittest.TestCase):
         # System Logs Detail Drawer buttons
         self.assertIn('id="log-detail-guidance-btn"', self.html)
         self.assertIn('id="log-detail-permissions-btn"', self.html)
+
+    def test_grouped_permissions_and_collapsible_health_details(self):
+        """Permission Manager separates into 4 groups and diagnostic clutter is collapsed."""
+        self.assertIn('id="perm-section-detection"', self.html)
+        self.assertIn('id="perm-section-response"', self.html)
+        self.assertIn('id="perm-section-quarantine"', self.html)
+        self.assertIn('id="perm-section-manual"', self.html)
+        self.assertIn('id="ml-details-collapse"', self.html)
+        self.assertIn('id="logs-health-details"', self.html)
+        self.assertIn('id="readiness-health-details"', self.html)
+        self.assertIn('System health details', self.html)
+        self.assertIn('id="clear-confirm-modal"', self.html)
+        self.assertIn('id="fix-recommended-actions-box"', self.html)
+
+        # Ensure monochrome SVG icons replaced legacy colorful UI emojis
+        for emoji in ['🔇', '🔔', '⚠️', '🛡️', '🔍', '📥', '🔒', 'ℹ️', '🔄', '📦', '🛑', '✅']:
+            self.assertNotIn(emoji, self.html, f"Found unexpected emoji icon in HTML: {emoji}")
+
+
+class TestDurableHomeOverviewAPI(unittest.TestCase):
+    """Tests database-backed /api/overview durability (>500 history), filters, sorting, and Quick Fix actions."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="hids_overview_test_")
+        self.db_path = os.path.join(self.temp_dir, "overview_test.db")
+        from log_database import LogDatabaseManager
+        self.temp_db = LogDatabaseManager(db_path=self.db_path, auto_start_worker=False)
+
+        now = time.time()
+        # Insert 520 durable finding records (exceeds legacy 500 in-memory cap)
+        batch = []
+        for i in range(520):
+            src = "ml_anomaly" if i % 4 == 0 else ("file" if i % 4 == 1 else ("process" if i % 4 == 2 else "integrity"))
+            methods = ["isolation_forest"] if i % 8 == 0 else (["lstm"] if i % 8 == 4 else (["yara"] if src == "file" else [src]))
+            rule_ver = "isolation_forest@1.0.0" if methods == ["isolation_forest"] else ("lstm_sequence@1.0.0" if methods == ["lstm"] else ("yara:RuleTest@1.0.0" if methods == ["yara"] else "heuristic@1.0"))
+            sev = "Critical" if i % 10 == 0 else ("High" if i % 3 == 0 else "Medium")
+            batch.append({
+                "event_id": f"dur_evt_{i:04d}",
+                "timestamp_epoch": now - (i * 60),
+                "event_type": "finding",
+                "source": src,
+                "severity": sev,
+                "message": f"Durable test alert #{i} from {rule_ver}",
+                "process_name": "evil_sample.exe" if i % 2 == 0 else "dropper.ps1",
+                "pid": 2000 + i,
+                "risk_score": 90 if sev == "Critical" else (75 if sev == "High" else 45),
+                "detection_methods": methods,
+                "rule_or_model_version": rule_ver,
+                "acknowledged": 1 if i >= 100 else 0,
+            })
+        self.temp_db._write_batch(batch)
+
+        self.orig_db = getattr(hids, 'log_database', None)
+        self.orig_cleared = getattr(hids, '_alerts_cleared_in_session', False)
+        self.orig_cleared_ep = getattr(hids, '_session_cleared_epoch', None)
+        hids.log_database = self.temp_db
+        hids._alerts_cleared_in_session = False
+        hids._session_cleared_epoch = None
+        self.client = app.test_client()
+
+    def tearDown(self):
+        hids.log_database = self.orig_db
+        hids._alerts_cleared_in_session = self.orig_cleared
+        hids._session_cleared_epoch = self.orig_cleared_ep
+        self.temp_db.close()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_overview_durable_totals_and_hourly_counts_beyond_500(self):
+        """GET /api/overview returns all 520 DB records, accurate hourly timeline, and pagination."""
+        res = self.client.get('/api/overview?page=1&page_size=25')
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data['success'])
+        self.assertTrue(data['database_available'])
+        self.assertEqual(data['totals']['total_alerts'], 520)
+        self.assertEqual(data['totals']['unacknowledged_count'], 100)
+        self.assertEqual(len(data['alerts']), 25)
+        self.assertEqual(data['pagination']['total_count'], 520)
+        self.assertGreaterEqual(len(data['hourly_timeline']), 24)
+        timeline_sum = sum(bucket['count'] for bucket in data['hourly_timeline'])
+        self.assertEqual(timeline_sum, 520)
+
+    def test_overview_filters_and_sorting(self):
+        """GET /api/overview filters accurately by detection_source, severity, search, and sort_by."""
+        # Filter by YARA detection source
+        res_yara = self.client.get('/api/overview?detection_source=yara&page_size=20')
+        data_yara = res_yara.get_json()
+        self.assertTrue(data_yara['success'])
+        self.assertGreater(data_yara['pagination']['total_count'], 0)
+        for a in data_yara['alerts']:
+            self.assertIn('yara', str(a.get('detection_methods', [])).lower() + str(a.get('rule_or_model_version', '')).lower())
+
+        # Filter by Isolation Forest
+        res_if = self.client.get('/api/overview?detection_source=isolation_forest&page_size=20')
+        data_if = res_if.get_json()
+        self.assertGreater(data_if['pagination']['total_count'], 0)
+        for a in data_if['alerts']:
+            self.assertIn('isolation_forest', str(a.get('rule_or_model_version', '')).lower())
+
+        # Sort by risk_score desc
+        res_sort = self.client.get('/api/overview?sort_by=risk_score&sort_dir=desc&page_size=10')
+        scores = [a['risk_score'] for a in res_sort.get_json()['alerts']]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_guidance_recommended_actions_specificity_and_ml_guardrail(self):
+        """Quick Fix recommends exact targets for confirmed threats and prohibits ML-only actions."""
+        from remediation_guidance import generate_finding_guidance
+
+        file_guidance = generate_finding_guidance({
+            "finding_id": "qf_file_1",
+            "source": "file",
+            "severity": "High",
+            "risk_score": 85,
+            "file_path": "C:\\Temp\\malware.exe",
+            "process_name": "malware.exe",
+            "sha256": "deadbeef" * 8,
+            "response_status": "detected_only",
+        })
+        actions = file_guidance.get("recommended_actions", [])
+        self.assertTrue(any(a["action_type"] == "quarantine" and a["target"] == "C:\\Temp\\malware.exe" for a in actions))
+
+        ml_guidance = generate_finding_guidance({
+            "finding_id": "qf_ml_1",
+            "source": "ml_anomaly",
+            "severity": "High",
+            "risk_score": 80,
+            "process_name": "python.exe",
+            "pid": 5512,
+        })
+        self.assertEqual(ml_guidance.get("recommended_actions", []), [])
 
 
 if __name__ == '__main__':

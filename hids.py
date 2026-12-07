@@ -33,7 +33,6 @@ from permission_safeguards import (
     validate_action_request,
     CRITICAL_SYSTEM_PROCESSES,
 )
-from signatures import FILE_SIGNATURES, PROCESS_SIGNATURES, KNOWN_MALICIOUS_HASHES
 from finding import Finding, get_normalized_hostname, get_utc_iso_timestamp
 from normalizer import normalize_path, normalize_process_details, normalize_hash, normalize_timestamp
 from file_integrity import FileIntegrityManager, compute_file_identity
@@ -73,8 +72,16 @@ from quarantine_manager import QuarantineManager
 from audit_forwarder import RemoteAuditForwarder
 from ml_pipeline import MLDetectionPipeline
 
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """Windows-safe RotatingFileHandler that tolerates locked backup files during rollover."""
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            pass
+
 # Configure logging
-log_handler = RotatingFileHandler('hids.log', maxBytes=1_000_000, backupCount=3)
+log_handler = SafeRotatingFileHandler('hids.log', maxBytes=1_000_000, backupCount=3)
 logging.basicConfig(
     handlers=[log_handler],
     level=logging.INFO,
@@ -82,6 +89,7 @@ logging.basicConfig(
 )
 
 app = Flask(__name__, template_folder='templates', static_folder='static')
+_response_policy_update_lock = threading.RLock()
 
 # Windows API Process Monitoring
 class ProcessMonitor:
@@ -286,23 +294,39 @@ class RegistryMonitor:
 
 class HIDS:
     def __init__(self, config_file: Optional[str] = None):
-        self.config_file = config_file or 'config.ini'
+        explicit_config = config_file is not None
+        self.config_file = config_file or os.environ.get('HIDS_CONFIG_FILE') or 'config.ini'
         self.config = configparser.ConfigParser()
         if not os.path.exists(self.config_file):
-            if self.config_file != 'config.ini' and os.path.exists('config.ini'):
+            if not explicit_config and self.config_file != 'config.ini' and os.path.exists('config.ini'):
                 logging.warning("Config file %s not found, falling back to config.ini", self.config_file)
                 self.config_file = 'config.ini'
-        self.config.read(self.config_file)
+        self.config.read(self.config_file, encoding='utf-8-sig')
         self.monitoring_active = False
+        self._alerts_cleared_in_session = False
+        self._session_cleared_epoch = None
         enable_privilege(win32con.SE_DEBUG_NAME)
 
         # Security mode configuration
         self.security_mode = self.config.get('LEDGER', 'security_mode', fallback='windows_enforced')
 
         # Tamper-evident hash-chained ledger and protected checkpoint
-        ledger_path = self.config.get('LEDGER', 'ledger_path', fallback='audit_ledger.jsonl')
-        checkpoint_path = self.config.get('LEDGER', 'checkpoint_path', fallback='checkpoint_store/ledger_checkpoint.json')
-        key_path = self.config.get('LEDGER', 'key_path', fallback='checkpoint_store/checkpoint.key')
+        default_dir = os.path.dirname(os.path.abspath(self.config_file)) if explicit_config else '.'
+        ledger_path = (
+            self.config.get('LEDGER', 'ledger_path', fallback=None)
+            or self.config.get('LEDGER', 'ledger_file', fallback=None)
+            or os.path.join(default_dir, 'audit_ledger.jsonl')
+        )
+        checkpoint_path = (
+            self.config.get('LEDGER', 'checkpoint_path', fallback=None)
+            or self.config.get('LEDGER', 'checkpoint_file', fallback=None)
+            or os.path.join(default_dir, 'checkpoint_store', 'ledger_checkpoint.json')
+        )
+        key_path = (
+            self.config.get('LEDGER', 'key_path', fallback=None)
+            or self.config.get('LEDGER', 'checkpoint_key_file', fallback=None)
+            or os.path.join(default_dir, 'checkpoint_store', 'checkpoint.key')
+        )
         self.audit_ledger = AuditLedger(
             ledger_path=ledger_path,
             checkpoint_path=checkpoint_path,
@@ -333,9 +357,20 @@ class HIDS:
 
         # Signature & IOC Manager (persistent rules & signed manifest)
         sig_ver = self.config.get('INDICATORS', 'signatures_version', fallback='2.0.0')
-        hash_file = self.config.get('INDICATORS', 'hash_indicators_file', fallback='hash_indicators.json')
-        rules_file = self.config.get('INDICATORS', 'signatures_active_file', fallback='signatures_active.yara')
-        manifest_file = self.config.get('INDICATORS', 'signature_manifest_file', fallback='signature_manifest.json')
+        hash_file = (
+            self.config.get('INDICATORS', 'hash_indicators_file', fallback=None)
+            or os.path.join(default_dir, 'hash_indicators.json')
+        )
+        rules_file = (
+            self.config.get('INDICATORS', 'signatures_active_file', fallback=None)
+            or self.config.get('PATHS', 'rules_file', fallback=None)
+            or os.path.join(default_dir, 'signatures_active.yara')
+        )
+        manifest_file = (
+            self.config.get('INDICATORS', 'signature_manifest_file', fallback=None)
+            or self.config.get('PATHS', 'rules_manifest_file', fallback=None)
+            or os.path.join(default_dir, 'signature_manifest.json')
+        )
         self.sig_manager = SignatureManager(
             initial_version=sig_ver,
             hash_indicators_path=hash_file,
@@ -377,10 +412,18 @@ class HIDS:
         self.deduplicator = AlertDeduplicator()
 
         # File baseline path
-        file_baseline_path = self.config.get('INTEGRITY', 'file_baseline', fallback='hids_file_baseline.json')
+        file_baseline_path = (
+            self.config.get('INTEGRITY', 'file_baseline', fallback=None)
+            or self.config.get('INTEGRITY', 'baseline_file', fallback=None)
+            or os.path.join(default_dir, 'hids_file_baseline.json')
+        )
 
         # Internal configuration, signatures, and baseline integrity monitor
-        internal_seal_path = self.config.get('INTEGRITY', 'internal_seal', fallback='internal_seal.json')
+        internal_seal_path = (
+            self.config.get('INTEGRITY', 'internal_seal', fallback=None)
+            or self.config.get('INTEGRITY', 'seal_file', fallback=None)
+            or os.path.join(default_dir, 'internal_seal.json')
+        )
         critical_components = [
             self.config_file,
             self.sig_manager.signatures_path,
@@ -389,12 +432,14 @@ class HIDS:
             self.baseline_path,
             file_baseline_path,
         ]
-        if os.path.exists('config.deployment.ini') and self.config_file != 'config.deployment.ini':
-            critical_components.append('config.deployment.ini')
-        if os.path.exists('config.ini') and self.config_file != 'config.ini':
-            critical_components.append('config.ini')
-        if os.path.exists('signatures.py'):
-            critical_components.append('signatures.py')
+        is_default_config = os.path.basename(self.config_file).lower() in ('config.ini', 'config.deployment.ini') and os.path.dirname(os.path.abspath(self.config_file)) == os.path.abspath('.')
+        if is_default_config:
+            if os.path.exists('config.deployment.ini') and self.config_file != 'config.deployment.ini':
+                critical_components.append('config.deployment.ini')
+            if os.path.exists('config.ini') and self.config_file != 'config.ini':
+                critical_components.append('config.ini')
+            if os.path.exists('signatures.py'):
+                critical_components.append('signatures.py')
 
         self.internal_integrity = InternalIntegrityMonitor(
             critical_files=critical_components,
@@ -447,22 +492,53 @@ class HIDS:
         )
 
         # Phase 6: Machine Learning Anomaly Detection Pipeline (Isolation Forest & LSTM)
-        ml_enabled = self.config.getboolean('ML', 'enabled', fallback=True)
+        ml_enabled = self.config.getboolean(
+            'ML', 'enabled',
+            fallback=self.config.getboolean('ML', 'enable_anomaly_detection', fallback=True)
+        )
         ml_shadow = self.config.getboolean('ML', 'shadow_mode', fallback=True)
-        ml_if_thresh = float(self.config.get('ML', 'isolation_forest_threshold', fallback='0.65'))
+        ml_if_thresh = float(
+            self.config.get('ML', 'isolation_forest_threshold', fallback=None)
+            or self.config.get('ML', 'if_threshold', fallback='0.65')
+        )
         ml_lstm_thresh = float(self.config.get('ML', 'lstm_threshold', fallback='0.70'))
+        ml_if_model_path = self.config.get('ML', 'if_model_path', fallback=None) or os.path.join(default_dir, 'isolation_forest.json')
+        ml_lstm_model_path = self.config.get('ML', 'lstm_model_path', fallback=None) or os.path.join(default_dir, 'lstm_sequence.json')
+        ml_lstm_timeout = float(self.config.get('ML', 'lstm_session_timeout_seconds', fallback='300.0'))
         self.ml_pipeline = MLDetectionPipeline(
             enabled=ml_enabled,
             shadow_mode=ml_shadow,
+            if_model_path=ml_if_model_path,
+            lstm_model_path=ml_lstm_model_path,
             if_threshold=ml_if_thresh,
             lstm_threshold=ml_lstm_thresh,
+            lstm_session_timeout_seconds=ml_lstm_timeout,
             signing_key=self.audit_ledger.secret_key,
         )
 
         self.load_baseline()
 
-        # Check signature manifest integrity on startup
+        # Check signature compilation & manifest integrity on startup
+        if not self.sig_manager.rules_valid or self.sig_manager.compile_error:
+            self.sensor_health.set_sensor_state('signatures', 'DEGRADED', self.sig_manager.compile_error or 'Invalid YARA rules')
+            sig_err_finding = Finding(
+                source="integrity",
+                message=f"SIGNATURE COMPILATION DEGRADED: {self.sig_manager.compile_error or 'Invalid active YARA rules'}",
+                severity="High",
+                confidence=1.0,
+                rule_or_detector_version="integrity:invalid_yara_rules@1.0.0",
+                response_status="alert_only",
+                evidence={
+                    "signatures_path": self.sig_manager.signatures_path,
+                    "signature_status": self.sig_manager.signature_status,
+                    "compile_error": self.sig_manager.compile_error,
+                },
+                alert_type="Integrity",
+            )
+            self.record_finding(sig_err_finding)
+
         if self.sig_manager.manifest_tampered:
+            self.sensor_health.set_sensor_state('signatures', 'DEGRADED', self.sig_manager.manifest_tamper_reason or 'Manifest tampered')
             manifest_finding = Finding(
                 source="integrity",
                 message=f"CRITICAL SIGNATURE MANIFEST COMPROMISE: {self.sig_manager.manifest_tamper_reason}",
@@ -470,10 +546,16 @@ class HIDS:
                 confidence=1.0,
                 rule_or_detector_version="integrity:signature_manifest_tampering@1.0.0",
                 response_status="alert_only",
-                evidence={"manifest_path": self.sig_manager.manifest_path, "reason": self.sig_manager.manifest_tamper_reason},
+                evidence={
+                    "manifest_path": self.sig_manager.manifest_path,
+                    "reason": self.sig_manager.manifest_tamper_reason,
+                    "rules_integrity_error": self.sig_manager.rules_integrity_error,
+                },
                 alert_type="Integrity",
             )
             self.record_finding(manifest_finding)
+        elif self.sig_manager.rules_valid:
+            self.sensor_health.set_sensor_state('signatures', 'ACTIVE')
 
         # Check audit ledger operational status
         if not self.audit_ledger.is_operational():
@@ -492,10 +574,14 @@ class HIDS:
             self.suspicious_activities.append(emergency_finding)
 
         # Persistent SQLite database for System Logs and fast event search
-        db_path = self.config.get('DATABASE', 'db_path', fallback='system_logs.db')
+        db_path = (
+            self.config.get('DATABASE', 'db_path', fallback=None)
+            or self.config.get('DATABASE', 'db_file', fallback=None)
+            or os.path.join(default_dir, 'system_logs.db')
+        )
         self.log_database = LogDatabaseManager(db_path=db_path)
-        # Backfill existing ledger records into database if ledger file exists
-        if os.path.exists(ledger_path):
+        # Backfill existing ledger records into database only if ledger is verified operational
+        if os.path.exists(ledger_path) and self.audit_ledger.is_operational():
             try:
                 self.log_database.sync_from_audit_ledger(ledger_path)
             except Exception as sync_exc:
@@ -519,8 +605,11 @@ class HIDS:
         version: str,
         category: Optional[str] = None,
         provenance: str = "analyst_update",
+        analyst_id: str = "system_operator",
     ) -> Tuple[bool, str]:
-        """Authorized update of active YARA rules, updating manifest and internal integrity seal."""
+        """Authorized update of active YARA rules, updating manifest, audit ledger, and internal integrity seal."""
+        if not getattr(self, 'audit_ledger', None) or not self.audit_ledger.is_operational():
+            return False, "Audit ledger unavailable or compromised; signature update refused (fail-closed policy)"
         ok, msg = self.sig_manager.update_rules(
             new_source=new_source,
             version=version,
@@ -531,13 +620,66 @@ class HIDS:
         )
         if ok:
             self.rules = self.sig_manager.active_rules
+            self.sensor_health.set_sensor_state('signatures', 'ACTIVE')
+            try:
+                rec = self.audit_ledger.append_record('signature_update', {
+                    'action': 'signature_update',
+                    'version': version,
+                    'category': category or 'full_ruleset',
+                    'provenance': provenance,
+                    'analyst_id': analyst_id,
+                    'outcome': 'ACTIVATED',
+                    'timestamp': get_utc_iso_timestamp(),
+                })
+                if getattr(self, 'log_database', None):
+                    self.log_database.enqueue_event({
+                        'event_id': f"sig_upd_{rec.get('sequence', int(time.time() * 1000))}_{uuid.uuid4().hex[:8]}",
+                        'timestamp_utc': get_utc_iso_timestamp(),
+                        'event_type': 'admin_action',
+                        'source': 'admin',
+                        'severity': 'Informational',
+                        'message': f"YARA signatures updated to v{version} ({provenance})",
+                        'resource_target': self.sig_manager.signatures_path,
+                        'action_result': 'activated',
+                        'ledger_seq': rec.get('sequence'),
+                        'ledger_hash': rec.get('record_hash'),
+                        'ledger_verified': 1,
+                    })
+            except Exception as exc:
+                logging.error("Failed to audit signature update: %s", exc)
         return ok, msg
 
-    def rollback_signatures(self) -> Tuple[bool, str]:
-        """Authorized rollback of YARA signatures, restoring backups and updating internal integrity seal."""
+    def rollback_signatures(self, analyst_id: str = "system_operator") -> Tuple[bool, str]:
+        """Authorized rollback of YARA signatures, restoring backups, auditing, and updating internal integrity seal."""
+        if not getattr(self, 'audit_ledger', None) or not self.audit_ledger.is_operational():
+            return False, "Audit ledger unavailable or compromised; signature rollback refused (fail-closed policy)"
         ok, msg = self.sig_manager.rollback(integrity_monitor=self.internal_integrity)
         if ok:
             self.rules = self.sig_manager.active_rules
+            try:
+                rec = self.audit_ledger.append_record('signature_rollback', {
+                    'action': 'signature_rollback',
+                    'restored_version': self.sig_manager.active_version,
+                    'analyst_id': analyst_id,
+                    'outcome': 'ROLLED_BACK',
+                    'timestamp': get_utc_iso_timestamp(),
+                })
+                if getattr(self, 'log_database', None):
+                    self.log_database.enqueue_event({
+                        'event_id': f"sig_rb_{rec.get('sequence', int(time.time() * 1000))}_{uuid.uuid4().hex[:8]}",
+                        'timestamp_utc': get_utc_iso_timestamp(),
+                        'event_type': 'admin_action',
+                        'source': 'admin',
+                        'severity': 'Medium',
+                        'message': f"YARA signatures rolled back to v{self.sig_manager.active_version}",
+                        'resource_target': self.sig_manager.signatures_path,
+                        'action_result': 'rolled_back',
+                        'ledger_seq': rec.get('sequence'),
+                        'ledger_hash': rec.get('record_hash'),
+                        'ledger_verified': 1,
+                    })
+            except Exception as exc:
+                logging.error("Failed to audit signature rollback: %s", exc)
         return ok, msg
 
     def add_ioc_hash(
@@ -551,7 +693,9 @@ class HIDS:
         md5_hash: Optional[str] = None,
     ) -> bool:
         """Authorized addition/update of an IOC hash, updating hash_indicators.json and resealing it."""
-        return self.sig_manager.add_hash_indicator(
+        if not getattr(self, 'audit_ledger', None) or not self.audit_ledger.is_operational():
+            return False
+        ok = self.sig_manager.add_hash_indicator(
             file_hash=file_hash,
             threat_name=threat_name,
             severity=severity,
@@ -561,6 +705,18 @@ class HIDS:
             md5_hash=md5_hash,
             integrity_monitor=self.internal_integrity,
         )
+        if ok:
+            try:
+                self.audit_ledger.append_record('hash_ioc_added', {
+                    'action': 'hash_ioc_added',
+                    'sha256': file_hash,
+                    'threat_name': threat_name,
+                    'source': source,
+                    'timestamp': get_utc_iso_timestamp(),
+                })
+            except Exception as exc:
+                logging.error("Failed to audit IOC hash update: %s", exc)
+        return ok
 
     def provision_baseline(self) -> bool:
         """Administrative action: explicitly provision, seal, and lock the baseline."""
@@ -759,9 +915,25 @@ class HIDS:
             self.log_database.flush(timeout=1.0)
         return True
 
+    def close(self):
+        """Gracefully stop monitoring and release database handles."""
+        try:
+            if self.monitoring_active:
+                self.stop_monitoring()
+        except Exception:
+            pass
+        if getattr(self, 'log_database', None):
+            try:
+                self.log_database.flush(timeout=1.0)
+                self.log_database.close()
+            except Exception:
+                pass
+
     def clear_logs(self):
         cleared_count = len(self.suspicious_activities)
         self.suspicious_activities.clear()
+        self._alerts_cleared_in_session = True
+        self._session_cleared_epoch = time.time()
         logging.info('Cleared suspicious activities log')
         if getattr(self, 'audit_ledger', None) and self.audit_ledger.is_operational():
             try:
@@ -880,6 +1052,51 @@ class HIDS:
 
         return self._start_background_thread(poll_processes, 'ProcessMonitor')
 
+    def _extract_yara_match_evidence(
+        self,
+        matches: List[Any],
+        matched_target: str,
+        timestamp_utc: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Extract structured rule metadata and bounded string match evidence for YARA hits."""
+        ts = timestamp_utc or get_utc_iso_timestamp()
+        rule_meta_list: List[Dict[str, Any]] = []
+        match_details: List[Dict[str, Any]] = []
+
+        for m in matches or []:
+            meta = self.sig_manager.get_rule_metadata(m.rule)
+            rule_meta_list.append(meta)
+            namespace = getattr(m, "namespace", None) or "default"
+            category = meta.get("category") or namespace
+            matched_strings: List[Dict[str, Any]] = []
+            for s_match in (getattr(m, "strings", None) or [])[:5]:
+                ident = getattr(s_match, "identifier", None)
+                instances = getattr(s_match, "instances", None)
+                if ident is not None and instances is not None:
+                    first_inst = instances[0] if instances else None
+                    sample_bytes = getattr(first_inst, "matched_data", b"") if first_inst else b""
+                    offset = getattr(first_inst, "offset", None) if first_inst else None
+                    preview = sample_bytes[:64].decode("utf-8", errors="replace") if isinstance(sample_bytes, (bytes, bytearray)) else str(sample_bytes)[:64]
+                    matched_strings.append({"identifier": ident, "offset": offset, "preview": preview})
+                elif isinstance(s_match, (tuple, list)) and len(s_match) >= 3:
+                    raw_val = s_match[2]
+                    preview = raw_val[:64].decode("utf-8", errors="replace") if isinstance(raw_val, (bytes, bytearray)) else str(raw_val)[:64]
+                    matched_strings.append({"identifier": str(s_match[1]), "offset": s_match[0], "preview": preview})
+
+            match_details.append({
+                "rule": m.rule,
+                "namespace": namespace,
+                "category": category,
+                "version": meta.get("version", self.sig_manager.active_version),
+                "severity": meta.get("severity", "High"),
+                "confidence": meta.get("confidence", 0.85),
+                "matched_target": matched_target,
+                "matched_strings": matched_strings,
+                "timestamp": ts,
+            })
+
+        return rule_meta_list, match_details
+
     def analyze_process(self, name, pid, path, command_line='', parent_pid=None, parent_name=None):
         try:
             proc_norm = normalize_process_details(pid, name=name, path=path, command_line=command_line)
@@ -923,13 +1140,99 @@ class HIDS:
             proc_event.parent_name = inferred_parent
             parent_name = inferred_parent
 
-            # 2. Behavioral ancestry detection (Office->Script, Script->LOLBAS, Masquerading)
+            # 2. YARA matching first (single traceable alert on signature hit, bypassing duplicate ML alerts)
+            process_data = f'{norm_name} {norm_path or ""} {norm_cmd or ""}'.encode('utf-8', errors='ignore')
+            proc_rules = getattr(self.sig_manager, 'process_rules', None) or self.process_rules
+            matches = proc_rules.match(data=process_data) if proc_rules else []
+
+            if matches:
+                event_ts = get_utc_iso_timestamp()
+                target_label = f"{norm_name} (PID: {pid})"
+                rule_meta_list, yara_details = self._extract_yara_match_evidence(
+                    matches, matched_target=target_label, timestamp_utc=event_ts
+                )
+                self.baseline_manager.record_process_observation(
+                    parent_name=parent_name,
+                    child_name=norm_name,
+                    exe_path=norm_path,
+                    is_compromised_or_alert=True,
+                )
+                score, severity, confidence = self.scorer.calculate_score_and_severity(
+                    matched_rules=rule_meta_list,
+                )
+                rule_version = f"yara:{matches[0].rule}@{rule_meta_list[0]['version']}"
+                alert_msg = f"SUSPICIOUS PROCESS: {norm_name} (PID: {pid}) - Matches: {', '.join(str(m.rule) for m in matches)}"
+                finding = Finding(
+                    source="process",
+                    message=alert_msg,
+                    severity=severity,
+                    confidence=confidence,
+                    timestamp=event_ts,
+                    detection_methods=["yara"],
+                    detection_source="yara",
+                    rule_or_detector_version=rule_version,
+                    rule_or_model_version=rule_version,
+                    response_status="detected_only",
+                    evidence={
+                        'process_name': norm_name,
+                        'pid': pid,
+                        'parent_pid': proc_event.parent_pid or proc_norm.get('parent_pid'),
+                        'parent_name': parent_name,
+                        'process_path': norm_path,
+                        'command_line': norm_cmd,
+                        'command_line_args': proc_norm.get('command_line_args'),
+                        'username': proc_norm.get('username'),
+                        'create_time': proc_norm.get('create_time'),
+                        'matched_target': target_label,
+                        'matched_yara_rules': [str(m.rule) for m in matches],
+                        'rule_metadata': rule_meta_list,
+                        'yara_matches_detail': yara_details,
+                        'risk_factors': ['malicious process'],
+                    },
+                    data_availability=data_availability,
+                    risk_score=score,
+                    process_name=norm_name,
+                    pid=pid,
+                    parent_pid=proc_event.parent_pid or proc_norm.get('parent_pid'),
+                    process_path=norm_path,
+                    command_line=norm_cmd,
+                    yara_rules=[str(m.rule) for m in matches],
+                    action_taken="Detected",
+                    action_result="detected_only",
+                    alert_type='Process',
+                    details={
+                        'risk_factors': ['malicious process'],
+                        'matched_rules': [str(m.rule) for m in matches],
+                    }
+                )
+                decision, resp_status, policy_record = self.response_policy.evaluate_process_response(
+                    finding,
+                    process_name=norm_name,
+                    pid=pid,
+                )
+                finding.response_status = resp_status
+                finding.evidence['response_policy'] = policy_record
+
+                if decision == 'terminate':
+                    if self.terminate_process(pid):
+                        finding.action_taken = 'Terminated'
+                        finding.response_status = 'terminated'
+                        finding.action_result = 'terminated'
+                    else:
+                        finding.action_taken = 'Detection only; termination failed'
+                        finding.response_status = 'termination_failed'
+                        finding.action_result = 'termination_failed'
+
+                self.record_finding(finding)
+                self.incident_correlator.correlate(finding)
+                return
+
+            # 3. Signature miss: behavioral ancestry detection & outbound network correlation
             ancestry_findings = self.ancestry_detector.analyze(proc_event)
             for af in ancestry_findings:
                 self.record_finding(af)
                 self.incident_correlator.correlate(af)
 
-            # 3. Outbound network correlation
             if proc_event.active_connections:
                 for conn_info in proc_event.active_connections:
                     net_event = NetworkEvent(
@@ -949,18 +1252,11 @@ class HIDS:
                         self.record_finding(net_finding)
                         self.incident_correlator.correlate(net_finding)
 
-            # 4. YARA matching & zero-day / anomaly checks
-            process_data = f'{norm_name} {norm_path or ""} {norm_cmd or ""}'.encode('utf-8', errors='ignore')
-            matches = self.process_rules.match(data=process_data)
             risk_factors = []
-            if matches:
-                risk_factors.append('malicious process')
-
-            # Baseline learning and anomaly checking
-            is_compromised = bool(matches or ancestry_findings)
+            is_compromised = bool(ancestry_findings)
             self.baseline_manager.record_process_observation(
                 parent_name=parent_name,
-                process_name=norm_name,
+                child_name=norm_name,
                 exe_path=norm_path,
                 is_compromised_or_alert=is_compromised,
             )
@@ -979,22 +1275,19 @@ class HIDS:
             zero_day = self.detect_zero_day_behavior(name=norm_name, pid=pid, path=norm_path, command_line=norm_cmd)
             risk_factors.extend(zero_day)
 
-            if matches or risk_factors:
+            if risk_factors:
                 alert_details = []
-                if matches:
-                    alert_details.append(f"Matches: {', '.join(str(match) for match in matches)}")
                 if zero_day:
                     alert_details.append(f"Zero-day heuristics: {', '.join(zero_day)}")
                 if risk_factors:
                     alert_details.append(f"risk_factors: {', '.join(dict.fromkeys(risk_factors))}")
                 alert_msg = f"SUSPICIOUS PROCESS: {norm_name} (PID: {pid}) - {' | '.join(alert_details)}"
 
-                rule_meta_list = [self.sig_manager.get_rule_metadata(m.rule) for m in matches]
                 score, severity, confidence = self.scorer.calculate_score_and_severity(
-                    matched_rules=rule_meta_list,
+                    matched_rules=[],
                     zero_day_markers=zero_day
                 )
-                rule_version = f"yara:{matches[0].rule}@{rule_meta_list[0]['version']}" if matches else "detector:process_zero_day@2.0.0"
+                rule_version = "detector:process_zero_day@2.0.0"
 
                 finding = Finding(
                     source="process",
@@ -1013,7 +1306,7 @@ class HIDS:
                         'command_line_args': proc_norm.get('command_line_args'),
                         'username': proc_norm.get('username'),
                         'create_time': proc_norm.get('create_time'),
-                        'matched_yara_rules': [str(m) for m in matches],
+                        'matched_yara_rules': [],
                         'risk_factors': list(dict.fromkeys(risk_factors)),
                         'zero_day': zero_day,
                     },
@@ -1024,12 +1317,12 @@ class HIDS:
                     parent_pid=proc_event.parent_pid or proc_norm.get('parent_pid'),
                     process_path=norm_path,
                     command_line=norm_cmd,
-                    yara_rules=[str(match) for match in matches],
+                    yara_rules=[],
                     action_taken="Detected",
                     alert_type='Process',
                     details={
                         'risk_factors': list(dict.fromkeys(risk_factors)),
-                        'matched_rules': [str(match) for match in matches],
+                        'matched_rules': [],
                     }
                 )
 
@@ -1045,12 +1338,40 @@ class HIDS:
                     if self.terminate_process(pid):
                         finding.action_taken = 'Terminated'
                         finding.response_status = 'terminated'
+                        finding.action_result = 'terminated'
                     else:
                         finding.action_taken = 'Detection only; termination failed'
                         finding.response_status = 'termination_failed'
+                        finding.action_result = 'termination_failed'
 
                 self.record_finding(finding)
                 self.incident_correlator.correlate(finding)
+
+            # 5. Route signature miss to Isolation Forest & LSTM ML anomaly detectors
+            if self.anomaly_detection and getattr(self, 'ml_pipeline', None) and self.ml_pipeline.enabled:
+                event_dict = {
+                    "pid": pid,
+                    "name": norm_name,
+                    "path": norm_path,
+                    "parent_pid": proc_event.parent_pid or proc_norm.get('parent_pid'),
+                    "parent_name": parent_name,
+                    "command_line": norm_cmd,
+                    "data_availability": dict(data_availability),
+                    "source": "process",
+                    "action": "process_created",
+                }
+                ml_findings = self.ml_pipeline.evaluate_telemetry(
+                    event_dict,
+                    has_signature_match=False,
+                    session_key=str(proc_event.parent_pid or pid)
+                )
+                for ml_f in ml_findings:
+                    # ML findings must remain alert-only; never terminate or quarantine
+                    ml_f.response_status = "shadow_mode_monitored" if self.ml_pipeline.shadow_mode else "alert_only"
+                    ml_f.action_taken = "Shadow Mode Monitored" if self.ml_pipeline.shadow_mode else "Alert only (ML finding)"
+                    ml_f.action_result = "alert_only"
+                    self.record_finding(ml_f)
+                    self.incident_correlator.correlate(ml_f)
         except Exception as exc:
             logging.error('Error analyzing process %s: %s', name, exc)
 
@@ -1095,7 +1416,7 @@ class HIDS:
             ))
 
         # 3. Route to ML anomaly detection pipeline
-        if getattr(self, 'ml_pipeline', None) and self.ml_pipeline.enabled:
+        if self.anomaly_detection and getattr(self, 'ml_pipeline', None) and self.ml_pipeline.enabled:
             event_dict = {
                 "pid": proc_event.pid,
                 "name": proc_event.name,
@@ -1189,7 +1510,7 @@ class HIDS:
             except Exception as fwd_exc:
                 logging.warning("Remote audit forwarder encountered error: %s", fwd_exc)
 
-        # Enqueue into persistent SQLite event database
+        # Enqueue into persistent SQLite event database with full provenance
         if hasattr(self, 'log_database') and self.log_database:
             try:
                 event_item = {
@@ -1210,10 +1531,28 @@ class HIDS:
                     "ledger_verified": ledger_verified,
                     "evidence": finding.evidence,
                     "data_availability": finding.data_availability,
+                    "detection_methods": finding.detection_methods,
+                    "rule_or_model_version": finding.rule_or_model_version,
+                    "confidence": finding.confidence,
+                    "sha256": finding.sha256,
+                    "action_result": finding.action_result,
+                    "acknowledged": finding.acknowledged,
+                    "acknowledged_at": finding.acknowledged_at,
+                    "acknowledged_by": finding.acknowledged_by,
                 }
-                self.log_database.enqueue_event(event_item)
+                enqueued = self.log_database.enqueue_event(event_item)
+                if not enqueued:
+                    finding.evidence['db_status'] = 'ENQUEUE_FAILED'
+                    finding.evidence['db_persisted'] = False
+                else:
+                    finding.evidence['db_persisted'] = True
             except Exception as db_exc:
                 logging.error("Failed to enqueue finding into log database: %s", db_exc)
+                finding.evidence['db_status'] = f'FAILED_{db_exc}'
+                finding.evidence['db_persisted'] = False
+        else:
+            finding.evidence['db_status'] = 'DATABASE_UNAVAILABLE'
+            finding.evidence['db_persisted'] = False
 
     def trigger_alert(
         self, message, risk_factors=None, process_name=None, pid=None, parent_pid=None,
@@ -1320,14 +1659,26 @@ class HIDS:
         lower_path = (file_path or '').lower()
         lower_name = os.path.basename(file_path).lower() if file_path else ''
 
-        if any(marker in lower_path for marker in ['\\startup', '\\runonce', '\\run', 'currentversion\\run', 'startup folder']):
+        # Exclude configured watch_paths prefix so isolated temp watch roots don't false-positive on %TEMP%
+        rel_lower_path = lower_path
+        watch_raw = self.config.get('PATHS', 'watch_paths', fallback='')
+        for wp in watch_raw.split(';'):
+            wp_clean = wp.strip()
+            if not wp_clean:
+                continue
+            wp_abs = os.path.abspath(wp_clean).lower()
+            if lower_path.startswith(wp_abs + os.sep) or lower_path == wp_abs:
+                rel_lower_path = lower_path[len(wp_abs):]
+                break
+
+        if any(marker in rel_lower_path for marker in ['\\startup', '\\runonce', '\\run', 'currentversion\\run', 'startup folder']):
             findings.append('suspicious persistence')
-        if any(marker in lower_path for marker in ['\\appdata\\local\\temp\\', '\\appdata\\roaming\\', '\\windows\\temp\\']):
+        if any(marker in rel_lower_path for marker in ['\\appdata\\local\\temp\\', '\\appdata\\roaming\\', '\\windows\\temp\\']):
             if lower_name.endswith(('.exe', '.dll', '.ps1', '.js', '.vbs', '.bat', '.cmd', '.scr')):
                 findings.append('suspicious persistence')
-        if lower_name.endswith(('.ps1', '.bat', '.cmd', '.js', '.vbs', '.scr')) and 'temp' in lower_path:
+        if lower_name.endswith(('.ps1', '.bat', '.cmd', '.js', '.vbs', '.scr')) and 'temp' in rel_lower_path:
             findings.append('suspicious script behavior')
-        if lower_name.endswith(('.exe', '.dll')) and any(marker in lower_path for marker in ['temp', 'download', 'cache']):
+        if lower_name.endswith(('.exe', '.dll')) and any(marker in rel_lower_path for marker in ['temp', 'download', 'cache']):
             findings.append('unknown executable')
         return list(dict.fromkeys(findings))
 
@@ -1422,25 +1773,37 @@ class HIDS:
                 data_availability.update(apk_info.get('data_availability', {}))
 
             # 3. Versioned YARA behavior rule matching with stability check
-            matches, yara_avail = safe_yara_scan(
-                self.sig_manager.active_rules, norm_path,
-                timeout_seconds=self.yara_timeout,
-                max_size_bytes=self.max_file_size_bytes
-            )
+            active_rules = getattr(self.sig_manager, 'active_rules', None)
+            if active_rules is not None:
+                matches, yara_avail = safe_yara_scan(
+                    active_rules, norm_path,
+                    timeout_seconds=self.yara_timeout,
+                    max_size_bytes=self.max_file_size_bytes
+                )
+            else:
+                matches, yara_avail = [], {'yara_scan': 'UNAVAILABLE:NO_COMPILED_RULES'}
             data_availability.update(yara_avail)
-            rule_meta_list = [self.sig_manager.get_rule_metadata(m.rule) for m in matches]
-
-            # 4. Structured IOC hash lookup (dual SHA-256 + MD5) & custom indicator markers
-            hash_match = self.sig_manager.lookup_hash(file_hash, md5_hash=file_md5)
-            custom_indicators, risk_factors, indicator_avail = self.detect_custom_indicators(
-                norm_path, file_hash=file_hash, md5_hash=file_md5
+            event_ts = get_utc_iso_timestamp()
+            rule_meta_list, yara_details = self._extract_yara_match_evidence(
+                matches, matched_target=norm_path, timestamp_utc=event_ts
             )
-            data_availability.update(indicator_avail)
 
-            if matches:
-                risk_factors.append('malicious signature')
-            zero_day_file = self.detect_zero_day_file_behavior(norm_path)
-            risk_factors.extend(zero_day_file)
+            # 4. Structured IOC hash lookup (dual SHA-256 + MD5); run fallback keyword/zero-day heuristics only on signature misses
+            hash_match = self.sig_manager.lookup_hash(file_hash, md5_hash=file_md5)
+            if matches or hash_match:
+                custom_indicators, risk_factors = [], []
+                zero_day_file = []
+                if matches:
+                    risk_factors.append('malicious signature')
+                if hash_match:
+                    risk_factors.append(f"known malicious hash: {hash_match.get('threat_name')}")
+            else:
+                custom_indicators, risk_factors, indicator_avail = self.detect_custom_indicators(
+                    norm_path, file_hash=file_hash, md5_hash=file_md5
+                )
+                data_availability.update(indicator_avail)
+                zero_day_file = self.detect_zero_day_file_behavior(norm_path)
+                risk_factors.extend(zero_day_file)
 
             if apk_info and apk_info.get('risk_factors'):
                 risk_factors.extend(apk_info.get('risk_factors', []))
@@ -1454,23 +1817,41 @@ class HIDS:
                 custom_markers=custom_indicators,
             )
 
-            # Ignore benign files with no threat signal
+            # Signature misses route to ML anomaly pipeline when enabled
             if not matches and not hash_match and not zero_day_file and (not apk_info or apk_info.get('risk_score', 0) == 0):
-                if getattr(self, 'ml_pipeline', None) and self.ml_pipeline.enabled:
+                if self.anomaly_detection and getattr(self, 'ml_pipeline', None) and self.ml_pipeline.enabled:
+                    ml_eval_path = norm_path
+                    watch_raw = self.config.get('PATHS', 'watch_paths', fallback='')
+                    for wp in watch_raw.split(';'):
+                        wp_clean = wp.strip()
+                        if wp_clean:
+                            wp_abs = os.path.abspath(wp_clean).lower()
+                            if norm_path.lower().startswith(wp_abs + os.sep) or norm_path.lower() == wp_abs:
+                                ml_eval_path = os.path.join('watched_root', norm_path[len(wp_abs):].lstrip('\\/'))
+                                break
                     event_dict = {
                         'path': norm_path,
+                        'ml_eval_path': ml_eval_path,
                         'name': os.path.basename(norm_path),
                         'size_bytes': file_identity.get('size_bytes'),
                         'ctime_utc': file_identity.get('ctime_utc'),
                         'mtime_utc': file_identity.get('mtime_utc'),
+                        'hour': 12,
+                        'signer_status': 'not_applicable' if not norm_path.lower().endswith(('.exe', '.dll', '.sys')) else 'unknown',
                         'data_availability': data_availability,
                         'source': 'file',
                         'action': action,
                     }
                     ml_findings = self.ml_pipeline.evaluate_telemetry(event_dict, has_signature_match=False)
                     for ml_f in ml_findings:
-                        self.record_finding(ml_f)
-                        self.incident_correlator.correlate(ml_f)
+                        ml_f.sha256 = file_hash
+                        if file_hash:
+                            ml_f.evidence['sha256'] = file_hash
+                        ml_f.evidence['path'] = norm_path
+                        is_new, processed_ml = self.deduplicator.process(ml_f, file_hash)
+                        if is_new:
+                            self.record_finding(processed_ml)
+                            self.incident_correlator.correlate(processed_ml)
                 return []
 
             self.last_alert_time[norm_path.lower()] = time.time()
@@ -1507,17 +1888,21 @@ class HIDS:
                 message=alert_msg,
                 severity=severity,
                 confidence=confidence,
+                timestamp=event_ts,
                 rule_or_detector_version=rule_version,
                 response_status=response_status,
+                sha256=file_hash,
                 evidence={
                     'path': norm_path,
                     'file_path': norm_path,
+                    'matched_target': norm_path,
                     'sha256': file_hash,
                     'size_bytes': file_identity.get('size_bytes'),
                     'ctime_utc': file_identity.get('ctime_utc'),
                     'mtime_utc': file_identity.get('mtime_utc'),
-                    'matched_yara_rules': [str(match) for match in matches],
+                    'matched_yara_rules': [str(match.rule) for match in matches],
                     'rule_metadata': rule_meta_list,
+                    'yara_matches_detail': yara_details,
                     'hash_ioc': hash_match,
                     'indicators': custom_indicators,
                     'risk_factors': list(dict.fromkeys(risk_factors)),
@@ -1528,14 +1913,14 @@ class HIDS:
                 risk_score=score,
                 process_name=os.path.basename(norm_path),
                 process_path=norm_path,
-                yara_rules=[str(match) for match in matches],
+                yara_rules=[str(match.rule) for match in matches],
                 action_taken=action_taken,
                 alert_type='File',
                 details={
                     'risk_factors': list(dict.fromkeys(risk_factors)),
                     'indicators': custom_indicators,
                     'apk': apk_info,
-                    'matched_rules': [str(match) for match in matches],
+                    'matched_rules': [str(match.rule) for match in matches],
                 }
             )
 
@@ -1544,7 +1929,7 @@ class HIDS:
             finding.evidence['response_policy'] = policy_record
 
             if decision == 'quarantine' and score >= 60:
-                destination = self.quarantine_file(norm_path)
+                destination = self.quarantine_file(norm_path, finding_id=finding.finding_id)
                 if destination:
                     action_taken = 'Quarantined'
                     response_status = 'quarantined'
@@ -1553,6 +1938,7 @@ class HIDS:
                     response_status = 'quarantine_failed'
                 finding.action_taken = action_taken
                 finding.response_status = response_status
+                finding.action_result = response_status
 
             # 6. Alert deduplication
             is_new, processed_finding = self.deduplicator.process(finding, file_hash)
@@ -1755,6 +2141,36 @@ class HIDS:
 
         return recovered
 
+    def _safe_database_status(self) -> Dict[str, Any]:
+        """Return database availability, stats, and write failure indicators without crashing."""
+        db = getattr(self, 'log_database', None)
+        if db is None or getattr(db, '_is_closed', False):
+            return {
+                'available': False,
+                'write_failure_count': getattr(db, 'write_failure_count', 0) if db else 0,
+                'last_write_error': getattr(db, 'last_write_error', 'Database closed or uninitialized') if db else 'Database uninitialized',
+                'stats': {},
+            }
+        try:
+            stats = db.get_stats()
+            return {
+                'available': True,
+                'write_failure_count': int(stats.get('write_failure_count', 0) or 0),
+                'last_write_error': stats.get('last_write_error'),
+                'stats': stats,
+            }
+        except Exception as exc:
+            return {
+                'available': False,
+                'write_failure_count': int(getattr(db, 'write_failure_count', 0) or 0),
+                'last_write_error': getattr(db, 'last_write_error', None) or str(exc),
+                'error': str(exc),
+                'stats': {
+                    'write_failure_count': int(getattr(db, 'write_failure_count', 0) or 0),
+                    'last_write_error': getattr(db, 'last_write_error', None) or str(exc),
+                },
+            }
+
     def get_status(self, auto_recover: bool = False):
         if self.monitoring_active and auto_recover:
             self.recover_dead_workers()
@@ -1795,6 +2211,13 @@ class HIDS:
         ledger_valid, ledger_errors = self.audit_ledger.verify_integrity() if self.audit_ledger else (False, [])
         dedup_summary = self.deduplicator.get_summary()
         health_summary = self.sensor_health.get_status()
+        sig_status = self.sig_manager.get_status() if hasattr(self, 'sig_manager') and self.sig_manager else {'healthy': False, 'status': 'UNAVAILABLE'}
+        ml_status = self.ml_pipeline.get_model_status() if hasattr(self, 'ml_pipeline') and self.ml_pipeline else {
+            'enabled': False, 'shadow_mode': True, 'overall_status': 'UNAVAILABLE',
+            'unknown_behavior_detection_active': False, 'tampered': False,
+            'isolation_forest': {'trained': False, 'tampered': False, 'status': 'UNAVAILABLE'},
+            'lstm_sequence': {'trained': False, 'tampered': False, 'status': 'UNAVAILABLE'},
+        }
 
         return {
             'status': health_summary['status'],
@@ -1807,16 +2230,24 @@ class HIDS:
             'baseline_status': self.baseline_manager.get_status(),
             'active_incidents': self.incident_correlator.get_active_incidents(),
             'lifecycle_telemetry': self.telemetry_collector.get_status(),
+            'signatures': sig_status,
             'ml_pipeline': {
-                'enabled': self.ml_pipeline.enabled if hasattr(self, 'ml_pipeline') else False,
-                'shadow_mode': self.ml_pipeline.shadow_mode if hasattr(self, 'ml_pipeline') else True,
-                'isolation_forest_trained': self.ml_pipeline.if_detector.is_trained if hasattr(self, 'ml_pipeline') else False,
-                'lstm_sequence_trained': self.ml_pipeline.lstm_detector.is_trained if hasattr(self, 'ml_pipeline') else False,
+                'enabled': ml_status.get('enabled', False),
+                'shadow_mode': ml_status.get('shadow_mode', True),
+                'overall_status': ml_status.get('overall_status', 'UNTRAINED_FALLBACK'),
+                'unknown_behavior_detection_active': ml_status.get('unknown_behavior_detection_active', False),
+                'tampered': ml_status.get('tampered', False),
+                'isolation_forest_trained': ml_status.get('isolation_forest', {}).get('trained', False),
+                'isolation_forest_tampered': ml_status.get('isolation_forest', {}).get('tampered', False),
+                'isolation_forest_status': ml_status.get('isolation_forest', {}).get('status', 'UNTRAINED'),
+                'lstm_sequence_trained': ml_status.get('lstm_sequence', {}).get('trained', False),
+                'lstm_sequence_tampered': ml_status.get('lstm_sequence', {}).get('tampered', False),
+                'lstm_sequence_status': ml_status.get('lstm_sequence', {}).get('status', 'UNTRAINED'),
             },
             'quarantine_dir': getattr(self, 'quarantine_dir', 'quarantine'),
             'response_policy': {
-                'allow_kill_process': getattr(getattr(self.incident_correlator, 'response_policy', None), 'allow_kill_process', False),
-                'allow_quarantine': getattr(getattr(self.incident_correlator, 'response_policy', None), 'allow_quarantine', False),
+                'allow_kill_process': self.response_policy.allow_kill_process,
+                'allow_quarantine': self.response_policy.allow_quarantine,
                 'critical_processes_protected': True,
                 'shadow_mode': getattr(getattr(self, 'ml_pipeline', None), 'shadow_mode', True),
             },
@@ -1828,7 +2259,7 @@ class HIDS:
                 'lifecycle_telemetry_status': self.telemetry_collector.get_status()['status'],
                 'sensors_healthy': health_summary['is_healthy'],
                 'sensor_health_status': health_summary['status'],
-                'anomaly_detection': self.anomaly_detection and not self.learning_mode,
+                'anomaly_detection': bool(self.anomaly_detection and not self.learning_mode and ml_status.get('unknown_behavior_detection_active', False)),
                 'baseline_relationships': len(self.behavior_baseline['process_tree']),
                 'baseline_tracked_ancestry': len(self.baseline_manager.process_ancestry),
                 'baseline_tracked_locations': len(self.baseline_manager.standard_exe_locations),
@@ -1841,6 +2272,8 @@ class HIDS:
                 'last_scan_files': self.last_periodic_scan_files,
                 'audit_ledger_operational': self.audit_ledger.is_operational() if self.audit_ledger else False,
                 'audit_ledger_valid': ledger_valid,
+                'audit_ledger_errors': ledger_errors[:10] if ledger_errors else (self.audit_ledger.compromise_errors[:10] if self.audit_ledger else []),
+                'audit_ledger_recovery_action': self.audit_ledger.get_recovery_action() if (self.audit_ledger and hasattr(self.audit_ledger, 'get_recovery_action')) else None,
                 'ledger_security_mode': self.security_mode,
                 'ledger_protection_status': self.audit_ledger.protection_status if self.audit_ledger else 'UNAVAILABLE',
                 'dpapi_active': self.audit_ledger.dpapi_active if self.audit_ledger else False,
@@ -1848,6 +2281,8 @@ class HIDS:
                 'internal_seal_valid': self.internal_integrity.is_sealed and not self.internal_integrity.seal_tampered,
                 'internal_seal_acl_protected': self.internal_integrity.acl_protected,
                 'signature_version': self.sig_manager.active_version,
+                'signature_healthy': sig_status.get('healthy', False),
+                'signature_status': sig_status.get('status', 'UNKNOWN'),
                 'signature_categories': len(self.sig_manager.categories),
                 'tracked_ioc_hashes': len(self.sig_manager.hash_indicators),
                 'ledger_records': (self.audit_ledger.last_sequence + 1) if self.audit_ledger else 0,
@@ -1856,10 +2291,7 @@ class HIDS:
                 'dedup_unique_targets': dedup_summary['unique_tracked_targets'],
                 'dedup_total_encounters': dedup_summary['total_encounters'],
             },
-            'database_status': {
-                'available': hasattr(self, 'log_database') and self.log_database is not None and not getattr(self.log_database, '_is_closed', False),
-                'stats': self.log_database.get_stats() if (hasattr(self, 'log_database') and self.log_database and not getattr(self.log_database, '_is_closed', False)) else {},
-            },
+            'database_status': self._safe_database_status(),
             'readiness_summary': self.get_readiness_status_summary(),
         }
 
@@ -1930,6 +2362,8 @@ class HIDS:
         # ML anomaly models check
         if_trained = False
         lstm_trained = False
+        if_tampered = False
+        lstm_tampered = False
         ml_shadow = True
         ml_enabled = False
         if hasattr(self, 'ml_pipeline') and self.ml_pipeline:
@@ -1937,17 +2371,27 @@ class HIDS:
             ml_shadow = getattr(self.ml_pipeline, 'shadow_mode', True)
             if hasattr(self.ml_pipeline, 'if_detector'):
                 if_trained = getattr(self.ml_pipeline.if_detector, 'is_trained', False)
+                if_tampered = getattr(self.ml_pipeline.if_detector, 'is_tampered', False)
             if hasattr(self.ml_pipeline, 'lstm_detector'):
                 lstm_trained = getattr(self.ml_pipeline.lstm_detector, 'is_trained', False)
+                lstm_tampered = getattr(self.ml_pipeline.lstm_detector, 'is_tampered', False)
+        ml_tampered = bool(if_tampered or lstm_tampered)
+
+        # Signatures health check
+        sig_status = self.sig_manager.get_status() if hasattr(self, 'sig_manager') and self.sig_manager else {'healthy': False, 'status': 'UNAVAILABLE'}
+        sig_healthy = bool(sig_status.get('healthy', False))
 
         # Database health check
-        db_available = hasattr(self, 'log_database') and self.log_database is not None and not getattr(self.log_database, '_is_closed', False)
-        db_stats = self.log_database.get_stats() if db_available else {}
+        db_info = self._safe_database_status()
+        db_available = db_info['available']
+        db_stats = db_info.get('stats', {})
+        db_write_failures = int(db_info.get('write_failure_count', 0) or 0)
 
         # Audit ledger health
         audit_operational = self.audit_ledger.is_operational() if self.audit_ledger else False
-        ledger_valid, ledger_errors = self.audit_ledger.verify_integrity() if self.audit_ledger else (False, []) if self.audit_ledger else (False, [])
+        ledger_valid, ledger_errors = self.audit_ledger.verify_integrity() if self.audit_ledger else (False, [])
         protection_status = getattr(self.audit_ledger, 'protection_status', 'UNAVAILABLE')
+        recovery_action = self.audit_ledger.get_recovery_action() if (self.audit_ledger and hasattr(self.audit_ledger, 'get_recovery_action')) else None
 
         # Internal seal
         seal_valid = bool(self.internal_integrity.is_sealed and not self.internal_integrity.seal_tampered)
@@ -1962,10 +2406,14 @@ class HIDS:
             blockers.append("Process lacks Administrator elevation; process socket inspection, registry hooks, and SYSTEM NTFS DACLs are degraded")
         if not sysmon_active:
             blockers.append("Windows Sysmon lifecycle telemetry channel not active; operating with process polling fallback (short-lived ephemeral processes may be missed)")
-        if ml_enabled and (not if_trained or not lstm_trained):
+        if not sig_healthy:
+            blockers.append(f"YARA signature engine is degraded ({sig_status.get('status')}); check rule compilation and signed manifest")
+        if ml_enabled and ml_tampered:
+            blockers.append("Machine learning anomaly model artifacts failed integrity verification (tampered/corrupt); unknown-behavior ML detection is disabled")
+        elif ml_enabled and (not if_trained or not lstm_trained):
             blockers.append("Machine learning anomaly detection models are untrained; operating in heuristic baseline fallback mode")
-        if not db_available:
-            blockers.append("SQLite system log database is offline or degraded; event persistence is suspended")
+        if not db_available or db_write_failures > 0:
+            blockers.append("SQLite system log database is offline or experiencing write failures; event persistence is degraded")
         if not audit_operational or not ledger_valid:
             blockers.append("Audit ledger is compromised or offline; containment actions fail closed")
         if not seal_valid:
@@ -1974,7 +2422,7 @@ class HIDS:
         ready_for_production = len(blockers) == 0
 
         # Operational verdict
-        if not audit_operational or not seal_valid or not db_available:
+        if not audit_operational or not ledger_valid or not seal_valid or not db_available or not sig_healthy or ml_tampered:
             deployment_state = "DEGRADED_UNHEALTHY"
             verdict_label = "Unhealthy / Degraded"
             verdict_badge = "badge-danger"
@@ -1988,6 +2436,8 @@ class HIDS:
             verdict_badge = "badge-healthy"
 
         status_color = "#27AE60" if ready_for_production else ("#F39C12" if deployment_state == "PILOT_STANDBY" else "#E74C3C")
+
+        ml_sub_status = "TAMPERED_UNAVAILABLE" if ml_tampered else ("TRAINED" if (if_trained and lstm_trained) else "UNTRAINED_FALLBACK")
 
         return {
             "success": True,
@@ -2015,23 +2465,39 @@ class HIDS:
                     "status": "HEALTHY" if sysmon_active else "DEGRADED",
                     "label": "Windows Lifecycle Telemetry"
                 },
+                "signatures": {
+                    "healthy": sig_healthy,
+                    "version": sig_status.get('version'),
+                    "rules_valid": sig_status.get('rules_valid', False),
+                    "manifest_tampered": sig_status.get('manifest_tampered', False),
+                    "compile_error": sig_status.get('compile_error'),
+                    "status": sig_status.get('status', 'UNKNOWN'),
+                    "label": "YARA Signature Engine"
+                },
                 "anomaly_models": {
                     "enabled": ml_enabled,
                     "isolation_forest_trained": if_trained,
+                    "isolation_forest_tampered": if_tampered,
                     "lstm_sequence_trained": lstm_trained,
+                    "lstm_sequence_tampered": lstm_tampered,
+                    "unknown_behavior_detection_active": bool(ml_enabled and not ml_tampered and if_trained and lstm_trained),
                     "shadow_mode": ml_shadow,
-                    "status": "TRAINED" if (if_trained and lstm_trained) else "UNTRAINED_FALLBACK",
+                    "status": ml_sub_status,
                     "label": "ML Anomaly Detection Models"
                 },
                 "database_storage": {
                     "available": db_available,
+                    "write_failure_count": db_write_failures,
+                    "last_write_error": db_stats.get('last_write_error'),
                     "stats": db_stats,
-                    "status": "HEALTHY" if db_available else "OFFLINE",
+                    "status": "HEALTHY" if (db_available and db_write_failures == 0) else ("DEGRADED" if db_available else "OFFLINE"),
                     "label": "SQLite Event Database"
                 },
                 "audit_ledger": {
                     "operational": audit_operational,
                     "integrity_valid": ledger_valid,
+                    "errors": ledger_errors[:10] if ledger_errors else (self.audit_ledger.compromise_errors[:10] if self.audit_ledger else []),
+                    "recovery_action": recovery_action,
                     "protection_status": protection_status,
                     "fail_closed_enforced": True,
                     "status": "HEALTHY" if (audit_operational and ledger_valid) else "COMPROMISED",
@@ -2056,8 +2522,50 @@ class HIDS:
             "disclaimer": "HIDS cannot guarantee detection or remediation of all unknown or zero-day attacks. Heuristic and ML anomaly detections are advisory."
         }
 
+class _LazyHIDSProxy:
+    """Lazy proxy for default module-level HIDS instance to avoid import-time side effects."""
+
+    def __init__(self):
+        object.__setattr__(self, "_instance", None)
+        object.__setattr__(self, "_lock", threading.RLock())
+
+    def _get_instance(self) -> HIDS:
+        inst = object.__getattribute__(self, "_instance")
+        if inst is None:
+            with object.__getattribute__(self, "_lock"):
+                inst = object.__getattribute__(self, "_instance")
+                if inst is None:
+                    inst = HIDS(config_file=os.environ.get("HIDS_CONFIG_FILE"))
+                    object.__setattr__(self, "_instance", inst)
+        return inst
+
+    def _set_instance(self, inst: Optional[HIDS]):
+        with object.__getattribute__(self, "_lock"):
+            object.__setattr__(self, "_instance", inst)
+
+    def __getattr__(self, name: str):
+        return getattr(self._get_instance(), name)
+
+    def __setattr__(self, name: str, value: Any):
+        setattr(self._get_instance(), name, value)
+
+    def __delattr__(self, name: str):
+        delattr(self._get_instance(), name)
+
+
+def set_active_hids(instance: Optional[HIDS]):
+    """Bind an isolated or custom HIDS instance for the Flask app."""
+    global hids
+    if isinstance(hids, _LazyHIDSProxy):
+        hids._set_instance(instance)
+    else:
+        proxy = _LazyHIDSProxy()
+        proxy._set_instance(instance)
+        hids = proxy
+
+
 # Flask API endpoints
-hids = HIDS()
+hids = _LazyHIDSProxy()
 
 @app.route('/')
 def index():
@@ -2075,6 +2583,36 @@ def status():
 def get_readiness():
     return jsonify(hids.get_readiness_status())
 
+def _find_finding_by_id(finding_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Locate a finding dictionary by ID across active memory and persistent SQLite database."""
+    if not finding_id:
+        return None
+    for a in reversed(hids.suspicious_activities):
+        f_dict = a.to_dict() if hasattr(a, 'to_dict') else a
+        if str(f_dict.get('finding_id')) == str(finding_id):
+            return f_dict
+    if getattr(hids, 'log_database', None):
+        try:
+            return hids.log_database.get_event_by_id(str(finding_id))
+        except Exception:
+            return None
+    return None
+
+
+def _is_ml_only_finding(finding_dict: Optional[Dict[str, Any]]) -> bool:
+    """Return True if a finding originates from ML anomaly detection without non-ML corroboration."""
+    if not finding_dict:
+        return False
+    methods = finding_dict.get('detection_methods') or []
+    if isinstance(methods, str):
+        methods = [methods]
+    if finding_dict.get('source') == 'ml_anomaly' or finding_dict.get('detection_source') in ('isolation_forest', 'lstm'):
+        return True
+    return bool(methods) and all(m in ('isolation_forest', 'lstm', 'ml_anomaly', 'correlated') for m in methods) and any(
+        m in ('isolation_forest', 'lstm', 'ml_anomaly') for m in methods
+    )
+
+
 @app.route('/api/findings', methods=['GET'])
 def get_findings():
     page = request.args.get('page', default=1, type=int)
@@ -2090,6 +2628,40 @@ def get_findings():
     for a in reversed(hids.suspicious_activities):
         f_dict = a.to_dict() if hasattr(a, 'to_dict') else a
         all_findings.append(f_dict)
+
+    # Fallback to persistent SQLite store if requested ID is not in memory or memory is empty (and not cleared)
+    if finding_id and not any(str(f.get('finding_id')) == str(finding_id) for f in all_findings):
+        if getattr(hids, 'log_database', None):
+            try:
+                hids.log_database.flush(timeout=0.2)
+                db_ev = hids.log_database.get_event_by_id(finding_id)
+                if db_ev:
+                    all_findings = [db_ev]
+            except Exception as exc:
+                logging.warning("DB fallback lookup for finding %s failed: %s", finding_id, exc)
+    elif not all_findings and not getattr(hids, '_alerts_cleared_in_session', False) and getattr(hids, 'log_database', None):
+        try:
+            hids.log_database.flush(timeout=0.2)
+            db_res = hids.log_database.query_events(
+                severity=severity,
+                source=source,
+                event_type='finding',
+                search_text=q or None,
+                page=page,
+                page_size=page_size,
+            )
+            return jsonify({
+                'success': True,
+                'findings': db_res['events'],
+                'total_count': db_res['total_count'],
+                'page': db_res['page'],
+                'page_size': db_res['page_size'],
+                'total_pages': db_res['total_pages'],
+                'has_prev': db_res['has_prev'],
+                'has_next': db_res['has_next'],
+            })
+        except Exception as exc:
+            logging.warning("DB fallback query for findings failed: %s", exc)
 
     filtered = []
     for f in all_findings:
@@ -2129,6 +2701,73 @@ def get_findings():
         'has_next': page < total_pages,
     })
 
+def _sync_acknowledge_memory(target_id: str, analyst_id: str, now_ts: str) -> bool:
+    found = False
+    for a in hids.suspicious_activities:
+        fid = getattr(a, 'finding_id', None) or (a.get('finding_id') if isinstance(a, dict) else None)
+        if str(fid) == str(target_id):
+            if hasattr(a, 'acknowledged'):
+                a.acknowledged = True
+                a.acknowledged_at = now_ts
+                a.acknowledged_by = analyst_id
+            elif isinstance(a, dict):
+                a['acknowledged'] = True
+                a['acknowledged_at'] = now_ts
+                a['acknowledged_by'] = analyst_id
+            found = True
+            break
+    return found
+
+
+@app.route('/api/findings/<finding_id>/acknowledge', methods=['POST'])
+@app.route('/api/findings/acknowledge', methods=['POST'])
+def acknowledge_finding(finding_id: Optional[str] = None):
+    data = request.get_json(silent=True) or {}
+    target_id = finding_id or data.get('finding_id')
+    if not target_id:
+        return jsonify({'success': False, 'error': 'finding_id is required'}), 400
+    analyst_id = str(data.get('analyst_id') or data.get('analyst') or 'web_operator_local').strip()
+    justification = str(data.get('justification') or 'Acknowledged by operator').strip()
+    now_ts = get_utc_iso_timestamp()
+
+    found_db = False
+    db_error = None
+
+    if getattr(hids, 'log_database', None):
+        try:
+            hids.log_database.flush(timeout=0.2)
+            found_db = hids.log_database.acknowledge_alert(str(target_id), analyst_id, justification)
+        except Exception as exc:
+            db_error = str(exc)
+            logging.error("Failed to update acknowledgement in database: %s", exc)
+
+    if db_error:
+        return jsonify({'success': False, 'error': f"Database acknowledgement failed: {db_error}", 'persisted_to_db': False}), 500
+
+    found_mem = _sync_acknowledge_memory(str(target_id), analyst_id, now_ts)
+    if not found_mem and not found_db:
+        return jsonify({'success': False, 'error': f"Finding '{target_id}' not found"}), 404
+
+    if getattr(hids, 'audit_ledger', None) and hids.audit_ledger.is_operational():
+        try:
+            hids.audit_ledger.append_record('alert_acknowledged', {
+                'event_id': str(target_id),
+                'acknowledged_by': analyst_id,
+                'justification': justification,
+                'timestamp': now_ts,
+            })
+        except Exception as exc:
+            logging.error("Failed to append finding acknowledgement to audit ledger: %s", exc)
+
+    return jsonify({
+        'success': True,
+        'finding_id': target_id,
+        'acknowledged': True,
+        'acknowledged_at': now_ts,
+        'acknowledged_by': analyst_id,
+        'persisted_to_db': found_db,
+    })
+
 @app.route('/api/guidance/<finding_id>')
 def get_guidance(finding_id: str):
     from remediation_guidance import generate_finding_guidance
@@ -2145,6 +2784,7 @@ def get_guidance(finding_id: str):
             try:
                 db_ev = hids.log_database.get_event(finding_id)
                 if db_ev:
+                    ev_blob = db_ev.get('evidence', {}) or {}
                     finding_dict = {
                         'finding_id': db_ev.get('event_id'),
                         'message': db_ev.get('message'),
@@ -2153,8 +2793,14 @@ def get_guidance(finding_id: str):
                         'process_name': db_ev.get('process_name'),
                         'pid': db_ev.get('pid'),
                         'process_path': db_ev.get('file_path'),
+                        'file_path': db_ev.get('file_path'),
+                        'sha256': db_ev.get('sha256') or ev_blob.get('sha256'),
+                        'yara_rules': ev_blob.get('matched_yara_rules') or [],
+                        'detection_methods': db_ev.get('detection_methods') or [],
+                        'response_status': db_ev.get('response_status'),
+                        'action_result': db_ev.get('action_result'),
                         'risk_score': db_ev.get('risk_score', 0),
-                        'evidence': db_ev.get('evidence', {}),
+                        'evidence': ev_blob,
                         'data_availability': db_ev.get('data_availability', {}),
                     }
             except Exception:
@@ -2229,8 +2875,68 @@ def clear():
     success = hids.clear_logs()
     return jsonify({
         'success': success,
-        'message': 'Active dashboard alerts cleared (audit ledger and database retained)' if success else 'Failed to clear active alerts'
+        'cleared_in_session': bool(getattr(hids, '_alerts_cleared_in_session', False)),
+        'message': 'Active dashboard alert feed cleared (permanent SQLite database and audit ledger retained)' if success else 'Failed to clear active alerts'
     })
+
+
+@app.route('/api/overview', methods=['GET'])
+def get_home_overview():
+    """Database-backed Home overview returning durable alert totals, 24h hourly timeline, and filtered/paged alerts."""
+    if not getattr(hids, 'log_database', None):
+        return jsonify({
+            'success': False,
+            'database_available': False,
+            'error': 'SQLite event database is offline or unavailable.',
+        }), 503
+
+    hours = request.args.get('hours', default=24, type=int)
+    time_range = (request.args.get('time_range') or 'all').strip().lower()
+    severity = request.args.get('severity')
+    detection_source = request.args.get('detection_source') or request.args.get('source')
+    search_text = request.args.get('q')
+    sort_by = request.args.get('sort_by', default='time')
+    sort_dir = request.args.get('sort_dir', default='desc')
+    page = request.args.get('page', default=1, type=int)
+    page_size = request.args.get('page_size', default=25, type=int)
+    include_cleared = str(request.args.get('include_cleared', 'false')).lower() in ('1', 'true', 'yes')
+
+    start_time = request.args.get('start_time')
+    end_time = request.args.get('end_time')
+    if not start_time and time_range in ('1h', '24h', '7d'):
+        now_ep = time.time()
+        delta = {'1h': 3600, '24h': 86400, '7d': 7 * 86400}[time_range]
+        start_time = now_ep - delta
+
+    cleared_after_epoch = None
+    if not include_cleared and getattr(hids, '_alerts_cleared_in_session', False):
+        cleared_after_epoch = getattr(hids, '_session_cleared_epoch', None)
+
+    try:
+        hids.log_database.flush(timeout=0.2)
+        overview = hids.log_database.get_home_overview(
+            hours=hours,
+            start_time=start_time,
+            end_time=end_time,
+            severity=severity,
+            detection_source=detection_source,
+            search_text=search_text,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            page=page,
+            page_size=page_size,
+            cleared_after_epoch=cleared_after_epoch,
+        )
+        overview['database_available'] = True
+        overview['cleared_in_session'] = bool(cleared_after_epoch is not None)
+        return jsonify(overview)
+    except Exception as exc:
+        logging.error("Failed to build durable overview from SQLite: %s", exc)
+        return jsonify({
+            'success': False,
+            'database_available': False,
+            'error': f'Database overview query failed: {exc}',
+        }), 500
 
 @app.route('/api/logs', methods=['GET'])
 def get_logs():
@@ -2373,6 +3079,23 @@ def get_permission_policy():
     q_stats = hids.quarantine_manager.get_storage_stats()
     ledger_valid, _ = hids.audit_ledger.verify_integrity() if hids.audit_ledger else (False, [])
 
+    ml_pipeline_obj = getattr(hids, 'ml_pipeline', None)
+    if_detector_obj = getattr(ml_pipeline_obj, 'if_detector', None) if ml_pipeline_obj else None
+    lstm_detector_obj = getattr(ml_pipeline_obj, 'lstm_detector', None) if ml_pipeline_obj else None
+    is_if_trained = getattr(if_detector_obj, 'is_trained', False)
+    is_lstm_trained = getattr(lstm_detector_obj, 'is_trained', False)
+    is_if_tampered = getattr(if_detector_obj, 'is_tampered', False)
+    is_lstm_tampered = getattr(lstm_detector_obj, 'is_tampered', False)
+    ml_tampered = bool(is_if_tampered or is_lstm_tampered)
+    ledger_errors = (hids.audit_ledger.compromise_errors if hids.audit_ledger else []) or []
+
+    if ml_tampered:
+        ml_unavail_reason = 'Model integrity verification failed (tampered or corrupt artifacts); unknown-behavior ML detection disabled'
+    elif not (is_if_trained and is_lstm_trained):
+        ml_unavail_reason = 'Model baseline not fully calibrated on benign system observations'
+    else:
+        ml_unavail_reason = None
+
     return jsonify({
         'success': True,
         'process_termination': {
@@ -2390,6 +3113,23 @@ def get_permission_policy():
             'quarantine_dir': q_stats['quarantine_dir'],
             'storage_stats': q_stats,
         },
+        'anomaly_detection': {
+            'enabled': bool(getattr(hids, 'anomaly_detection', True) and getattr(ml_pipeline_obj, 'enabled', True)),
+            'source': 'config.ini [MONITORING] anomaly_detection',
+            'isolation_forest_trained': is_if_trained,
+            'isolation_forest_tampered': is_if_tampered,
+            'isolation_forest_status': getattr(if_detector_obj, 'status', 'UNTRAINED') if if_detector_obj else 'UNAVAILABLE',
+            'lstm_sequence_trained': is_lstm_trained,
+            'lstm_sequence_tampered': is_lstm_tampered,
+            'lstm_sequence_status': getattr(lstm_detector_obj, 'status', 'UNTRAINED') if lstm_detector_obj else 'UNAVAILABLE',
+            'unknown_behavior_detection_active': bool(getattr(hids, 'anomaly_detection', True) and getattr(ml_pipeline_obj, 'enabled', True) and is_if_trained and is_lstm_trained and not ml_tampered),
+            'if_threshold': getattr(if_detector_obj, 'threshold', 0.65) if if_detector_obj else 0.65,
+            'lstm_threshold': getattr(lstm_detector_obj, 'threshold', 0.70) if lstm_detector_obj else 0.70,
+            'shadow_mode': getattr(ml_pipeline_obj, 'shadow_mode', True),
+            'model_version': getattr(if_detector_obj, 'MODEL_VERSION', '1.0.0') if if_detector_obj else '1.0.0',
+            'last_trained': getattr(if_detector_obj, 'training_metadata', {}).get('trained_at') if if_detector_obj else None,
+            'unavailable_reason': ml_unavail_reason,
+        },
         'ml_anomaly_policy': {
             'mode': 'shadow_mode (alert-only)',
             'containment_allowed': False,
@@ -2398,11 +3138,14 @@ def get_permission_policy():
         'audit_ledger_status': {
             'operational': hids.audit_ledger.is_operational() if hids.audit_ledger else False,
             'valid': ledger_valid,
+            'errors': ledger_errors[:10],
+            'recovery_action': hids.audit_ledger.get_recovery_action() if (hids.audit_ledger and hasattr(hids.audit_ledger, 'get_recovery_action')) else None,
             'protection_status': hids.audit_ledger.protection_status if hids.audit_ledger else 'UNAVAILABLE',
             'fail_closed_enforced': True,
         },
         'policy': {
             'kill_process': allow_kill,
+            'quarantine': allow_quar,
             'kill_threshold_severity': hids.response_policy.kill_threshold_severity,
             'threshold_severity': hids.response_policy.kill_threshold_severity,
             'kill_threshold_confidence': hids.response_policy.kill_threshold_confidence,
@@ -2413,6 +3156,204 @@ def get_permission_policy():
             'critical_processes_protected': list(CRITICAL_SYSTEM_PROCESSES),
         },
         'storage': q_stats
+    })
+
+def _persist_response_policy_change(setting: str, enabled: bool, analyst_id: str, justification: str):
+    """Persist one response-policy switch atomically, update runtime policy, then audit it."""
+    if setting not in {'kill_process', 'quarantine', 'anomaly_detection'}:
+        return False, 'Unsupported policy setting', 400
+    ledger = getattr(hids, 'audit_ledger', None)
+    if not ledger or not ledger.is_operational():
+        return False, 'Audit ledger unavailable or compromised; policy changes are disabled', 503
+
+    config_path = os.path.abspath(hids.config_file)
+    if not os.path.isfile(config_path):
+        return False, 'Active configuration file is unavailable', 503
+
+    with _response_policy_update_lock:
+        original_bytes = None
+        replaced = False
+        config_section = 'MONITORING' if setting == 'anomaly_detection' else 'RESPONSE'
+        previous_value = hids.config.getboolean(config_section, setting, fallback=(setting in {'quarantine', 'anomaly_detection'}))
+        tmp_path = config_path + '.policy.tmp'
+        try:
+            with open(config_path, 'rb') as source:
+                original_bytes = source.read()
+            original_text = original_bytes.decode('utf-8-sig')
+            value_text = 'true' if enabled else 'false'
+            section_match = re.search(rf'(?ims)^\s*\[{config_section}\]\s*\r?\n.*?(?=^\s*\[[^\]]+\]\s*$|\Z)', original_text)
+            if section_match:
+                block = section_match.group(0)
+                key_match = re.search(rf'(?im)^\s*{re.escape(setting)}\s*=.*$', block)
+                if key_match:
+                    block = block[:key_match.start()] + f'{setting} = {value_text}' + block[key_match.end():]
+                else:
+                    block = block.rstrip() + f'\n{setting} = {value_text}\n'
+                updated_text = original_text[:section_match.start()] + block + original_text[section_match.end():]
+            else:
+                updated_text = original_text.rstrip() + f'\n\n[{config_section}]\n{setting} = {value_text}\n'
+
+            # Also mirror to [ML] enabled if setting is anomaly_detection
+            if setting == 'anomaly_detection':
+                ml_section_match = re.search(r'(?ims)^\s*\[ML\]\s*\r?\n.*?(?=^\s*\[[^\]]+\]\s*$|\Z)', updated_text)
+                if ml_section_match:
+                    ml_block = ml_section_match.group(0)
+                    ml_key_match = re.search(r'(?im)^\s*enabled\s*=.*$', ml_block)
+                    if ml_key_match:
+                        ml_block = ml_block[:ml_key_match.start()] + f'enabled = {value_text}' + ml_block[ml_key_match.end():]
+                    else:
+                        ml_block = ml_block.rstrip() + f'\nenabled = {value_text}\n'
+                    updated_text = updated_text[:ml_section_match.start()] + ml_block + updated_text[ml_section_match.end():]
+
+            with open(tmp_path, 'w', encoding='utf-8', newline='') as staged:
+                staged.write(updated_text)
+                staged.flush()
+                os.fsync(staged.fileno())
+            apply_windows_acl(tmp_path, raise_on_failure=True)
+            os.replace(tmp_path, config_path)
+            replaced = True
+            apply_windows_acl(config_path, raise_on_failure=True)
+
+            monitor = getattr(hids, 'internal_integrity', None)
+            if monitor and not monitor.update_component_seal(config_path):
+                raise OSError('Could not update the configuration integrity seal')
+
+            ledger_record = ledger.append_record('response_policy_changed', {
+                'setting': setting,
+                'enabled': enabled,
+                'analyst_id': analyst_id,
+                'justification': justification,
+                'previous_value': previous_value,
+                'timestamp': get_utc_iso_timestamp(),
+            })
+
+            hids.config.set(config_section, setting, value_text)
+            if setting == 'kill_process':
+                hids.response_policy.allow_kill_process = enabled
+            elif setting == 'quarantine':
+                hids.response_policy.allow_quarantine = enabled
+            elif setting == 'anomaly_detection':
+                hids.anomaly_detection = enabled
+                if hasattr(hids, 'ml_pipeline') and hids.ml_pipeline:
+                    hids.ml_pipeline.enabled = enabled
+                if hids.config.has_section('ML'):
+                    hids.config.set('ML', 'enabled', value_text)
+
+            if getattr(hids, 'log_database', None):
+                try:
+                    hids.log_database.enqueue_event({
+                        'event_id': f'policy_{ledger_record.get("sequence", int(time.time() * 1000))}',
+                        'event_type': 'response_policy',
+                        'source': 'admin',
+                        'severity': 'Medium',
+                        'message': f'Response policy {setting} set to {value_text}',
+                        'resource_target': setting,
+                        'ledger_seq': ledger_record.get('sequence'),
+                        'ledger_hash': ledger_record.get('record_hash'),
+                        'ledger_verified': 1,
+                    })
+                except Exception:
+                    logging.exception('Policy was applied and ledgered, but SQLite mirror logging failed')
+            return True, 'Response policy saved and applied', 200
+        except Exception as exc:
+            logging.exception('Could not apply response policy setting %s', setting)
+            if replaced and original_bytes is not None:
+                try:
+                    with open(tmp_path, 'wb') as rollback_file:
+                        rollback_file.write(original_bytes)
+                        rollback_file.flush()
+                        os.fsync(rollback_file.fileno())
+                    apply_windows_acl(tmp_path, raise_on_failure=True)
+                    os.replace(tmp_path, config_path)
+                    if getattr(hids, 'internal_integrity', None):
+                        hids.internal_integrity.update_component_seal(config_path)
+                except Exception:
+                    logging.critical('Response policy rollback failed; restart HIDS and verify config seal')
+                hids.config.read(config_path, encoding='utf-8-sig')
+                hids.response_policy.allow_kill_process = hids.config.getboolean('RESPONSE', 'kill_process', fallback=False)
+                hids.response_policy.allow_quarantine = hids.config.getboolean('RESPONSE', 'quarantine', fallback=True)
+                hids.anomaly_detection = hids.config.getboolean('MONITORING', 'anomaly_detection', fallback=True)
+            return False, f'Policy change failed: {exc}', 500
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+@app.route('/api/permissions/policy', methods=['POST'])
+def update_permission_policy():
+    auth_ok, auth_err, auth_code = check_permission_auth()
+    if not auth_ok:
+        return jsonify({'success': False, 'error': auth_err}), auth_code
+
+    data = request.get_json(silent=True) or {}
+    valid, message = validate_action_request(data)
+    if not valid:
+        return jsonify({'success': False, 'error': message}), 400
+    setting = data.get('setting')
+    enabled = data.get('enabled')
+    if setting not in {'kill_process', 'quarantine', 'anomaly_detection'} or type(enabled) is not bool:
+        return jsonify({'success': False, 'error': 'Provide a supported setting and boolean enabled value'}), 400
+
+    success, result_message, status_code = _persist_response_policy_change(
+        setting,
+        enabled,
+        str(data.get('analyst_id') or data.get('analyst') or 'web_operator_local').strip(),
+        str(data.get('justification') or '').strip(),
+    )
+    return jsonify({'success': success, 'message': result_message, 'error': None if success else result_message}), status_code
+
+
+@app.route('/api/permissions/windows-settings', methods=['GET'])
+def get_windows_settings():
+    from windows_security_settings import get_windows_security_settings
+    try:
+        payload = get_windows_security_settings()
+        payload['success'] = True
+        return jsonify(payload)
+    except Exception as exc:
+        logging.error("Failed to inspect Windows security settings: %s", exc)
+        return jsonify({
+            'success': False,
+            'error': f'Unable to inspect Windows security settings: {exc}',
+            'settings': [],
+        }), 500
+
+
+@app.route('/api/permissions/windows-settings/open', methods=['POST'])
+def open_windows_setting_route():
+    auth_ok, auth_err, auth_code = check_permission_auth()
+    if not auth_ok:
+        return jsonify({'success': False, 'error': auth_err}), auth_code
+
+    from windows_security_settings import open_windows_security_setting
+    data = request.get_json(silent=True) or {}
+    setting_id = str(data.get('setting_id') or '').strip()
+    if not setting_id:
+        return jsonify({'success': False, 'error': 'setting_id is required'}), 400
+
+    launched, msg, meta = open_windows_security_setting(setting_id)
+    if not meta:
+        return jsonify({'success': False, 'error': msg}), 400
+
+    if getattr(hids, 'audit_ledger', None) and hids.audit_ledger.is_operational():
+        try:
+            hids.audit_ledger.append_record('windows_settings_opened', {
+                'setting_id': setting_id,
+                'setting_name': meta.get('name'),
+                'launched': launched,
+                'timestamp': get_utc_iso_timestamp(),
+            })
+        except Exception:
+            pass
+
+    return jsonify({
+        'success': True,
+        'launched': launched,
+        'message': msg,
+        'settings_path': meta.get('settings_path'),
+        'settings_uri': meta.get('settings_uri'),
     })
 
 @app.route('/api/permissions/quarantine', methods=['GET', 'POST'])
@@ -2445,14 +3386,7 @@ def handle_quarantine():
     justification = str(data.get('justification') or '').strip()
     finding_id = data.get('finding_id')
 
-    # Fail closed audit ledger check
-    if not hids.audit_ledger or not hids.audit_ledger.is_operational():
-        return jsonify({
-            'success': False,
-            'error': 'Audit ledger is offline or compromised; quarantine refused (fail-closed policy)'
-        }), 503
-
-    # Check ML anomaly finding safeguard
+    # Check ML anomaly finding safeguard across memory and DB
     if data.get('source') == 'ml_anomaly':
         return jsonify({
             'success': False,
@@ -2460,22 +3394,28 @@ def handle_quarantine():
         }), 403
 
     if finding_id:
-        target_finding = None
-        for act in reversed(hids.suspicious_activities):
-            f_dict = act.to_dict() if hasattr(act, 'to_dict') else act
-            if str(f_dict.get('finding_id')) == str(finding_id):
-                target_finding = f_dict
-                break
-        if target_finding and target_finding.get('source') == 'ml_anomaly':
+        target_finding = _find_finding_by_id(finding_id)
+        if _is_ml_only_finding(target_finding):
             return jsonify({
                 'success': False,
                 'error': 'ML anomaly detections are alert-only and prohibited from authorizing containment'
             }), 403
 
+    if not hids.response_policy.allow_quarantine:
+        return jsonify({'success': False, 'error': 'Quarantine disabled by response policy'}), 403
+
+    # Fail-closed audit check only after the request has passed policy checks.
+    if not hids.audit_ledger or not hids.audit_ledger.is_operational():
+        return jsonify({
+            'success': False,
+            'error': 'Audit ledger is offline or compromised; quarantine refused (fail-closed policy)'
+        }), 503
+
     dest = hids.quarantine_manager.quarantine_file(
         file_path=file_path,
         finding_id=finding_id,
         detection_reason=justification,
+        analyst=analyst_id,
     )
     if not dest:
         return jsonify({
@@ -2485,16 +3425,31 @@ def handle_quarantine():
 
     details = hids.quarantine_manager.get_file_details(os.path.basename(dest))
     sha256 = details.get('sha256', 'unknown') if details else 'unknown'
+    audit_rec = getattr(hids.quarantine_manager, 'last_audit_record', None)
 
     if hasattr(hids, 'log_database') and hids.log_database:
         hids.log_database.enqueue_event({
-            'event_id': f"quar_{int(time.time()*1000)}",
+            'event_id': f"quar_{uuid.uuid4().hex[:12]}",
+            'timestamp_utc': get_utc_iso_timestamp(),
             'event_type': 'response_action',
             'source': 'admin',
             'severity': 'Medium',
-            'message': f"File quarantined by administrator: {os.path.basename(dest)}",
+            'message': f"File quarantined by administrator ({analyst_id}): {os.path.basename(dest)}",
             'resource_target': dest,
             'file_path': dest,
+            'sha256': sha256,
+            'action_result': 'quarantined',
+            'ledger_seq': audit_rec.get('sequence') if audit_rec else None,
+            'ledger_hash': audit_rec.get('record_hash') if audit_rec else None,
+            'ledger_verified': 1 if audit_rec else 0,
+            'evidence': {
+                'action': 'quarantine',
+                'analyst_id': analyst_id,
+                'justification': justification,
+                'finding_id': finding_id,
+                'original_path': file_path,
+                'destination': dest,
+            },
         })
 
     return jsonify({
@@ -2518,12 +3473,18 @@ def restore_file_action():
 
     filename = data.get('filename')
     destination = data.get('destination_path')
-    analyst_id = str(data.get('analyst_id') or 'web_operator_local').strip()
+    analyst_id = str(data.get('analyst_id') or data.get('analyst') or 'web_operator_local').strip()
     justification = str(data.get('justification') or '').strip()
     expected_sha256 = data.get('expected_sha256')
 
     if not filename or not destination:
         return jsonify({'success': False, 'error': 'Both filename and destination_path are required'}), 400
+
+    if not hids.audit_ledger or not hids.audit_ledger.is_operational():
+        return jsonify({
+            'success': False,
+            'error': 'Audit ledger unavailable or compromised; restoration refused (fail-closed policy)'
+        }), 503
 
     success, msg = hids.quarantine_manager.restore_file(
         quarantined_filename=filename,
@@ -2535,15 +3496,28 @@ def restore_file_action():
     if not success:
         return jsonify({'success': False, 'error': msg}), 400
 
+    audit_rec = getattr(hids.quarantine_manager, 'last_audit_record', None)
     if hasattr(hids, 'log_database') and hids.log_database:
         hids.log_database.enqueue_event({
-            'event_id': f"restore_{int(time.time()*1000)}",
+            'event_id': f"restore_{uuid.uuid4().hex[:12]}",
+            'timestamp_utc': get_utc_iso_timestamp(),
             'event_type': 'response_action',
             'source': 'admin',
             'severity': 'Medium',
-            'message': f"Quarantined file restored by reviewer: {filename} -> {destination}",
+            'message': f"Quarantined file restored by reviewer ({analyst_id}): {filename} -> {destination}",
             'resource_target': destination,
             'file_path': destination,
+            'action_result': 'restored',
+            'ledger_seq': audit_rec.get('sequence') if audit_rec else None,
+            'ledger_hash': audit_rec.get('record_hash') if audit_rec else None,
+            'ledger_verified': 1 if audit_rec else 0,
+            'evidence': {
+                'action': 'restore',
+                'filename': filename,
+                'analyst_id': analyst_id,
+                'justification': justification,
+                'destination': destination,
+            },
         })
 
     return jsonify({'success': True, 'message': msg, 'destination': destination})
@@ -2560,11 +3534,17 @@ def purge_file_action():
         return jsonify({'success': False, 'error': val_err}), 400
 
     filename = data.get('filename')
-    analyst_id = str(data.get('analyst_id') or 'web_operator_local').strip()
+    analyst_id = str(data.get('analyst_id') or data.get('analyst') or 'web_operator_local').strip()
     justification = str(data.get('justification') or '').strip()
 
     if not filename:
         return jsonify({'success': False, 'error': 'filename is required'}), 400
+
+    if not hids.audit_ledger or not hids.audit_ledger.is_operational():
+        return jsonify({
+            'success': False,
+            'error': 'Audit ledger unavailable or compromised; purge refused (fail-closed policy)'
+        }), 503
 
     success, msg = hids.quarantine_manager.purge_file(
         quarantined_filename=filename,
@@ -2574,32 +3554,114 @@ def purge_file_action():
     if not success:
         return jsonify({'success': False, 'error': msg}), 400
 
-    if hasattr(hids, 'log_database') and hids.log_database:
-        hids.log_database.enqueue_event({
-            'event_id': f"purge_{int(time.time()*1000)}",
-            'event_type': 'response_action',
-            'source': 'admin',
-            'severity': 'Low',
-            'message': f"Quarantined sample purged by administrator: {filename}",
-            'resource_target': filename,
-        })
+    action_result = 'pending_audit_log' if ('PENDING_AUDIT_LOG' in msg or 'needs review' in msg) else 'purged'
+    audit_rec = getattr(hids.quarantine_manager, 'last_audit_record', None)
 
-    return jsonify({'success': True, 'message': msg})
+    if hasattr(hids, 'log_database') and hids.log_database:
+        try:
+            hids.log_database.enqueue_event({
+                'event_id': f"purge_{uuid.uuid4().hex[:12]}",
+                'timestamp_utc': get_utc_iso_timestamp(),
+                'event_type': 'response_action',
+                'source': 'admin',
+                'severity': 'Low',
+                'message': f"Quarantined sample purged by administrator ({analyst_id}): {filename}",
+                'resource_target': filename,
+                'action_result': action_result,
+                'ledger_seq': audit_rec.get('sequence') if audit_rec else None,
+                'ledger_hash': audit_rec.get('record_hash') if audit_rec else None,
+                'ledger_verified': 1 if audit_rec else 0,
+                'evidence': {
+                    'action': 'purge',
+                    'filename': filename,
+                    'analyst_id': analyst_id,
+                    'justification': justification,
+                    'outcome': action_result,
+                },
+            })
+        except Exception:
+            logging.exception('Quarantine purge completed and ledgered, but SQLite mirror logging failed')
+
+    return jsonify({'success': True, 'action_result': action_result, 'message': msg})
+
+def _record_termination_attempt(
+    pid: int,
+    process_name: Optional[str],
+    analyst_id: str,
+    justification: str,
+    finding_id: Optional[str],
+    outcome: str,
+    action_result: str,
+    reason: str = "",
+    create_time: Optional[float] = None,
+):
+    """Persist termination attempt (succeeded, denied, or failed) into audit ledger and SQLite."""
+    ts = get_utc_iso_timestamp()
+    audit_rec = None
+    if getattr(hids, 'audit_ledger', None) and hids.audit_ledger.is_operational():
+        try:
+            audit_rec = hids.audit_ledger.append_record('process_termination_action', {
+                'action': 'process_termination',
+                'pid': pid,
+                'process_name': process_name or 'unknown',
+                'create_time': create_time,
+                'analyst_id': analyst_id,
+                'justification': justification,
+                'finding_id': finding_id,
+                'outcome': outcome,
+                'action_result': action_result,
+                'reason': reason,
+                'timestamp': ts,
+            })
+        except Exception as exc:
+            logging.error("Failed to audit termination attempt for PID %s: %s", pid, exc)
+
+    if getattr(hids, 'log_database', None):
+        try:
+            hids.log_database.enqueue_event({
+                'event_id': f"term_{pid}_{uuid.uuid4().hex[:10]}",
+                'timestamp_utc': ts,
+                'event_type': 'response_action',
+                'source': 'admin',
+                'severity': 'High' if outcome == 'TERMINATED' else 'Medium',
+                'message': f"Process termination {action_result}: {process_name or 'unknown'} (PID: {pid})",
+                'resource_target': process_name or str(pid),
+                'process_name': process_name or '',
+                'pid': pid,
+                'action_result': action_result,
+                'ledger_seq': audit_rec.get('sequence') if audit_rec else None,
+                'ledger_hash': audit_rec.get('record_hash') if audit_rec else None,
+                'ledger_verified': 1 if audit_rec else 0,
+                'evidence': {
+                    'action': 'process_termination',
+                    'pid': pid,
+                    'process_name': process_name,
+                    'analyst_id': analyst_id,
+                    'justification': justification,
+                    'finding_id': finding_id,
+                    'outcome': outcome,
+                    'reason': reason,
+                },
+            })
+        except Exception as exc:
+            logging.error("Failed to record termination attempt in DB: %s", exc)
+    return audit_rec
+
 
 @app.route('/api/permissions/terminate', methods=['POST'])
 def terminate_process_action():
     auth_ok, auth_err, auth_code = check_permission_auth()
     if not auth_ok:
-        return jsonify({'success': False, 'error': auth_err}), auth_code
+        return jsonify({'success': False, 'action_result': 'denied by policy', 'error': auth_err}), auth_code
 
     data = request.get_json(silent=True) or {}
     val_ok, val_err = validate_action_request(data)
     if not val_ok:
-        return jsonify({'success': False, 'error': val_err}), 400
+        return jsonify({'success': False, 'action_result': 'denied by policy', 'error': val_err}), 400
 
     pid = data.get('pid')
     if not pid or not isinstance(pid, int) or pid <= 0:
-        return jsonify({'success': False, 'error': 'Valid positive integer PID is mandatory'}), 400
+        return jsonify({'success': False, 'action_result': 'denied by policy', 'error': 'Valid positive integer PID is mandatory'}), 400
 
     analyst_id = str(data.get('analyst_id') or data.get('analyst') or 'web_operator_local').strip()
     justification = str(data.get('justification') or '').strip()
@@ -2610,103 +3672,258 @@ def terminate_process_action():
 
     # Protected critical Windows OS processes checked immediately
     if expected_name and is_critical_process(expected_name):
+        err_msg = f"Termination refused: critical system process '{expected_name}' (PID: {pid}) is protected Windows OS infrastructure"
+        _record_termination_attempt(pid, expected_name, analyst_id, justification, finding_id, 'DENIED_PROTECTED_PROCESS', 'protected process', err_msg)
         return jsonify({
             'success': False,
-            'error': f"Termination refused: critical system process '{expected_name}' (PID: {pid}) is protected Windows OS infrastructure"
+            'action_result': 'protected process',
+            'error': err_msg
         }), 403
 
-    # 1. Fail-closed audit ledger check
+    # Check response policy first
+    allow_kill = hids.config.getboolean('RESPONSE', 'kill_process', fallback=False)
+    if not allow_kill:
+        err_msg = 'Process termination disabled by response policy ([RESPONSE] kill_process=false)'
+        _record_termination_attempt(pid, expected_name, analyst_id, justification, finding_id, 'DENIED_BY_POLICY', 'denied by policy', err_msg)
+        return jsonify({
+            'success': False,
+            'action_result': 'denied by policy',
+            'error': err_msg
+        }), 403
+
+    # Fail closed for otherwise authorized termination requests.
     if not hids.audit_ledger or not hids.audit_ledger.is_operational():
         return jsonify({
             'success': False,
+            'action_result': 'denied by policy',
             'error': 'Audit ledger unavailable or compromised; process termination refused (fail-closed policy)'
         }), 503
 
-    # 2. Check response policy: termination disabled by default
-    allow_kill = hids.config.getboolean('RESPONSE', 'kill_process', fallback=False)
-    if not allow_kill:
-        return jsonify({
-            'success': False,
-            'error': 'Process termination disabled by response policy ([RESPONSE] kill_process=false)'
-        }), 403
-
-    # 3. ML anomaly finding safeguard
+    # 3. ML anomaly finding safeguard across memory and DB
     if finding_id:
-        target_finding = None
-        for act in reversed(hids.suspicious_activities):
-            f_dict = act.to_dict() if hasattr(act, 'to_dict') else act
-            if str(f_dict.get('finding_id')) == str(finding_id):
-                target_finding = f_dict
-                break
-        if target_finding and target_finding.get('source') == 'ml_anomaly':
+        target_finding = _find_finding_by_id(finding_id)
+        if _is_ml_only_finding(target_finding):
+            err_msg = 'ML anomaly findings operate in alert-only mode and are strictly prohibited from authorizing process termination'
+            _record_termination_attempt(pid, expected_name, analyst_id, justification, finding_id, 'DENIED_ML_ONLY', 'denied by policy', err_msg)
             return jsonify({
                 'success': False,
-                'error': 'ML anomaly findings operate in alert-only mode and are strictly prohibited from authorizing process termination'
+                'action_result': 'denied by policy',
+                'error': err_msg
             }), 403
 
     # 4. Revalidate process target (PID reuse / target change defense)
-    valid_proc, proc_obj, reval_msg = revalidate_process_target(
+    reval_res = revalidate_process_target(
         pid=pid,
         expected_name=expected_name,
         expected_create_time=expected_create_time,
         expected_exe_path=expected_exe_path,
     )
+    valid_proc, proc_obj, reval_msg = reval_res[0], reval_res[1], reval_res[2]
+    reval_status = getattr(reval_res, 'status', 'PID changed') or 'PID changed'
+
     if not valid_proc or not proc_obj:
-        return jsonify({'success': False, 'error': reval_msg}), 409
+        status_code = 403 if reval_status in ('protected process', 'access denied') else (404 if reval_status == 'process exited' else 409)
+        _record_termination_attempt(pid, expected_name, analyst_id, justification, finding_id, f'FAILED_{reval_status.upper().replace(" ", "_")}', reval_status, reval_msg)
+        return jsonify({'success': False, 'action_result': reval_status, 'error': reval_msg}), status_code
 
     proc_name = proc_obj.name().lower()
 
     # 5. Protected critical Windows OS processes
     if is_critical_process(proc_name):
+        err_msg = f"Process '{proc_name}' (PID: {pid}) is protected Windows OS infrastructure; termination permanently prohibited"
+        _record_termination_attempt(pid, proc_name, analyst_id, justification, finding_id, 'DENIED_PROTECTED_PROCESS', 'protected process', err_msg)
         return jsonify({
             'success': False,
-            'error': f"Process '{proc_name}' (PID: {pid}) is protected Windows OS infrastructure; termination permanently prohibited"
+            'action_result': 'protected process',
+            'error': err_msg
         }), 403
 
-    # 6. Execute termination
+    # 6. Execute termination with exit verification
     try:
         p_create_time = proc_obj.create_time() if hasattr(proc_obj, 'create_time') else None
         proc_obj.terminate()
 
-        # Record into immutable audit ledger
-        audit_rec = hids.audit_ledger.append_record('process_termination_action', {
-            'action': 'process_termination',
-            'pid': pid,
-            'process_name': proc_name,
-            'create_time': p_create_time,
-            'analyst_id': analyst_id,
-            'justification': justification,
-            'finding_id': finding_id,
-            'outcome': 'TERMINATED',
-            'timestamp': get_utc_iso_timestamp(),
-        })
+        # Wait for termination verification
+        try:
+            proc_obj.wait(timeout=2.0)
+        except psutil.TimeoutExpired:
+            try:
+                proc_obj.kill()
+                proc_obj.wait(timeout=1.0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+                pass
 
-        # Enqueue into log database
-        if hasattr(hids, 'log_database') and hids.log_database:
-            hids.log_database.enqueue_event({
-                'event_id': f"term_{pid}_{int(time.time()*1000)}",
-                'event_type': 'response_action',
-                'source': 'admin',
-                'severity': 'High',
-                'message': f"Process terminated by administrator: {proc_name} (PID: {pid})",
-                'resource_target': proc_name,
-                'process_name': proc_name,
-                'pid': pid,
-                'ledger_seq': audit_rec.get('sequence') if audit_rec else None,
-                'ledger_hash': audit_rec.get('record_hash') if audit_rec else None,
-                'ledger_verified': 1 if audit_rec else 0,
-            })
+        if proc_obj.is_running():
+            err_msg = f"Process PID {pid} did not terminate within timeout window"
+            _record_termination_attempt(pid, proc_name, analyst_id, justification, finding_id, 'FAILED_TIMEOUT', 'timeout', err_msg, p_create_time)
+            return jsonify({
+                'success': False,
+                'action_result': 'timeout',
+                'error': err_msg
+            }), 504
+
+        audit_rec = _record_termination_attempt(
+            pid, proc_name, analyst_id, justification, finding_id,
+            'TERMINATED', 'terminated', 'Process terminated after revalidation', p_create_time
+        )
 
         return jsonify({
             'success': True,
+            'action_result': 'terminated',
             'message': f"Successfully terminated process '{proc_name}' (PID: {pid})",
             'pid': pid,
             'process_name': proc_name,
             'audit_sequence': audit_rec.get('sequence') if audit_rec else None,
         })
+    except psutil.AccessDenied as exc:
+        _record_termination_attempt(pid, proc_name, analyst_id, justification, finding_id, 'FAILED_ACCESS_DENIED', 'access denied', str(exc))
+        return jsonify({'success': False, 'action_result': 'access denied', 'error': str(exc)}), 403
+    except psutil.NoSuchProcess:
+        _record_termination_attempt(pid, proc_name, analyst_id, justification, finding_id, 'ALREADY_EXITED', 'process exited', 'Process already exited')
+        return jsonify({'success': True, 'action_result': 'process exited', 'message': f"Process PID {pid} already exited"}), 200
     except Exception as exc:
         logging.error("Failed to terminate process %s: %s", pid, exc)
-        return jsonify({'success': False, 'error': f"Termination failed: {exc}"}), 500
+        _record_termination_attempt(pid, proc_name, analyst_id, justification, finding_id, 'FAILED_SYSTEM_ERROR', 'system error', str(exc))
+        return jsonify({'success': False, 'action_result': 'system error', 'error': f"Termination failed: {exc}"}), 500
+
+@app.route('/api/alerts/recent', methods=['GET'])
+def get_recent_alerts():
+    cursor = request.args.get('cursor')
+    created_after = request.args.get('created_after')
+    limit = request.args.get('limit', default=50, type=int)
+    unacknowledged_only = request.args.get('unacknowledged_only', default=False, type=lambda v: str(v).lower() in ('1', 'true', 'yes'))
+
+    if not hasattr(hids, 'log_database') or not hids.log_database:
+        return jsonify({'success': False, 'error': 'Database offline'}), 503
+
+    hids.log_database.flush(timeout=0.2)
+    db_res = hids.log_database.get_recent_alerts(
+        cursor=cursor,
+        created_after=created_after,
+        limit=limit,
+        unacknowledged_only=unacknowledged_only,
+    )
+    alerts = db_res.get('alerts', [])
+
+    for a in alerts:
+        a['notification_event'] = {
+            'should_notify': a.get('severity') in ('High', 'Critical') and not a.get('acknowledged'),
+            'sound_recommended': a.get('severity') in ('High', 'Critical') and not a.get('acknowledged'),
+            'severity': a.get('severity'),
+            'detection_methods': a.get('detection_methods') or [a.get('source', 'unknown')],
+            'affected_target': a.get('resource_target') or a.get('process_name') or a.get('file_path') or 'Unknown Target',
+            'recommended_next_action': 'Investigate immediately' if a.get('severity') in ('High', 'Critical') else 'Review finding',
+        }
+
+    return jsonify({
+        'success': True,
+        'count': len(alerts),
+        'alerts': alerts,
+        'next_cursor': db_res.get('cursor') or cursor,
+    })
+
+@app.route('/api/alerts/hourly-counts', methods=['GET'])
+def get_hourly_counts():
+    hours = request.args.get('hours', default=24, type=int)
+    if not hasattr(hids, 'log_database') or not hids.log_database:
+        return jsonify({'success': False, 'error': 'Database offline'}), 503
+
+    counts = hids.log_database.get_hourly_counts(hours=hours)
+    return jsonify({
+        'success': True,
+        'hours': hours,
+        'counts': counts,
+    })
+
+@app.route('/api/alerts/<event_id>/acknowledge', methods=['POST'])
+@app.route('/api/alerts/acknowledge', methods=['POST'])
+def acknowledge_alert(event_id=None):
+    auth_ok, auth_err, auth_code = check_permission_auth()
+    if not auth_ok:
+        return jsonify({'success': False, 'error': auth_err}), auth_code
+
+    data = request.get_json(silent=True) or {}
+    target_id = event_id or data.get('event_id')
+    if not target_id:
+        return jsonify({'success': False, 'error': 'event_id is required'}), 400
+
+    analyst_id = str(data.get('analyst_id') or data.get('analyst') or 'web_operator_local').strip()
+    justification = str(data.get('justification') or 'Acknowledged by operator').strip()
+
+    if not hasattr(hids, 'log_database') or not hids.log_database:
+        return jsonify({'success': False, 'error': 'Database offline'}), 503
+
+    hids.log_database.flush(timeout=0.2)
+    ok = hids.log_database.acknowledge_alert(target_id, analyst_id, justification)
+    if not ok:
+        return jsonify({'success': False, 'error': f"Alert '{target_id}' not found or update failed"}), 404
+
+    now_ts = get_utc_iso_timestamp()
+    _sync_acknowledge_memory(str(target_id), analyst_id, now_ts)
+
+    if hasattr(hids, 'audit_ledger') and hids.audit_ledger and hids.audit_ledger.is_operational():
+        hids.audit_ledger.append_record('alert_acknowledged', {
+            'event_id': target_id,
+            'acknowledged_by': analyst_id,
+            'justification': justification,
+            'timestamp': now_ts,
+        })
+
+    return jsonify({
+        'success': True,
+        'event_id': target_id,
+        'acknowledged': True,
+        'acknowledged_by': analyst_id,
+        'acknowledged_at': now_ts,
+    })
+
+@app.route('/api/ml/status', methods=['GET'])
+def get_ml_status():
+    if not hasattr(hids, 'ml_pipeline') or not hids.ml_pipeline:
+        return jsonify({'success': False, 'error': 'ML pipeline offline'}), 503
+    return jsonify({
+        'success': True,
+        'status': hids.ml_pipeline.get_model_status(),
+    })
+
+@app.route('/api/ml/retrain', methods=['POST'])
+def retrain_ml_models():
+    auth_ok, auth_err, auth_code = check_permission_auth()
+    if not auth_ok:
+        return jsonify({'success': False, 'error': auth_err}), auth_code
+
+    data = request.get_json(silent=True) or {}
+    valid, message = validate_action_request(data)
+    if not valid:
+        return jsonify({'success': False, 'error': message}), 400
+
+    analyst_id = str(data.get('analyst_id') or 'web_operator_local').strip()
+    justification = str(data.get('justification') or '').strip()
+
+    if not hasattr(hids, 'audit_ledger') or not hids.audit_ledger or not hids.audit_ledger.is_operational():
+        return jsonify({'success': False, 'error': 'Audit ledger offline or compromised'}), 503
+
+    if not hasattr(hids, 'ml_pipeline') or not hids.ml_pipeline:
+        return jsonify({'success': False, 'error': 'ML pipeline offline'}), 503
+
+    success, res_meta = hids.ml_pipeline.train_on_baseline()
+    if not success:
+        return jsonify({'success': False, 'error': str(res_meta)}), 500
+
+    audit_rec = hids.audit_ledger.append_record('ml_models_retrained', {
+        'action': 'ml_models_retrained',
+        'analyst_id': analyst_id,
+        'justification': justification,
+        'result': 'MODELS_TRAINED_AND_SIGNED',
+        'timestamp': get_utc_iso_timestamp(),
+    })
+
+    return jsonify({
+        'success': True,
+        'message': 'ML anomaly models successfully retrained and signed on benign observations',
+        'audit_sequence': audit_rec.get('sequence') if audit_rec else None,
+        'model_status': hids.ml_pipeline.get_model_status(),
+    })
 
 if __name__ == "__main__":
     import argparse
