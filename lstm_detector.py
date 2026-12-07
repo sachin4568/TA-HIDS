@@ -291,6 +291,12 @@ class LSTMSequenceAnomalyDetector:
         predicted by the trained recurrent LSTM weights and empirical transition priors.
         Returns: (normalized_score [0.0, 1.0], unexpected_transitions_list).
         """
+        if not isinstance(token_ids, list):
+            raise ValueError("token_ids must be a list")
+        if len(token_ids) > LSTMSequenceFeatureExtractor.MAX_SEQ_LENGTH:
+            raise ValueError("token_ids exceeds the maximum sequence length")
+        if any(type(token_id) is not int or not 0 <= token_id < self.vocab_size for token_id in token_ids):
+            raise ValueError("token_ids contains an invalid vocabulary index")
         if not self.is_trained or getattr(self, "is_tampered", False) or len(token_ids) < 2:
             return 0.0, []
 
@@ -358,10 +364,35 @@ class LSTMSequenceAnomalyDetector:
             for sid, _ in sorted_sids[:to_drop]:
                 self.sessions.pop(sid, None)
 
+    def _invalid_input_result(self, status: str) -> Dict[str, Any]:
+        return {
+            "score": 0.0,
+            "is_anomaly": False,
+            "threshold": self.threshold,
+            "sequence_tokens": [],
+            "unexpected_transitions": [],
+            "model_version": self.MODEL_VERSION,
+            "trained": self.is_trained,
+            "tampered": self.is_tampered,
+            "status": status,
+            "degraded": True,
+        }
+
     def record_and_score_event(self, session_key: str, raw_event: Dict[str, Any]) -> Dict[str, Any]:
         """
         Update the session event history with a new event and compute sequence anomaly score.
         """
+        if not isinstance(session_key, str) or not session_key.strip() or len(session_key) > 256:
+            return self._invalid_input_result("INVALID_SESSION_KEY")
+        if not isinstance(raw_event, dict):
+            return self._invalid_input_result("INVALID_EVENT")
+        try:
+            risk_score = float(raw_event.get("risk_score", 0) or 0)
+        except (TypeError, ValueError):
+            return self._invalid_input_result("INVALID_EVENT")
+        if not math.isfinite(risk_score):
+            return self._invalid_input_result("INVALID_EVENT")
+
         token_name = LSTMSequenceFeatureExtractor.classify_event(raw_event)
         token_id = LSTMSequenceFeatureExtractor.token_to_id(token_name)
         now = time.time()

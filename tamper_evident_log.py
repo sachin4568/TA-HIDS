@@ -195,6 +195,18 @@ class AuditLedger:
         self.checkpoint_path = os.path.abspath(checkpoint_path)
         self.key_path = os.path.abspath(key_path)
         self.security_mode = security_mode.strip().lower()
+        if self.security_mode not in ("windows_enforced", "portable_dev"):
+            self.is_compromised = True
+            self.compromise_errors = [f"Unsupported audit ledger security mode: {security_mode}"]
+            self.is_enforced = False
+            self.dpapi_active = False
+            self.acl_enforced = False
+            self.protection_status = "FAILED_CLOSED_INVALID_SECURITY_MODE"
+            self.secret_key = b""
+            self.last_sequence = -1
+            self.last_hash = GENESIS_PREV_HASH
+            logger.critical("LEDGER SECURITY INITIALIZATION FAILED: %s", "; ".join(self.compromise_errors))
+            return
 
         # Track security protection state explicitly
         self.is_enforced = (self.security_mode == "windows_enforced")
@@ -366,7 +378,11 @@ class AuditLedger:
 
     def is_operational(self) -> bool:
         """Returns True if the ledger is verified and accepting writes."""
-        return not self.is_compromised and bool(self.secret_key)
+        if self.is_compromised or not self.secret_key:
+            return False
+        if self.is_enforced:
+            return self.dpapi_active and self.acl_enforced
+        return True
 
     def _sign_checkpoint(self, checkpoint_data: Dict[str, Any]) -> str:
         """Compute HMAC-SHA256 signature for checkpoint payload."""
@@ -435,9 +451,22 @@ class AuditLedger:
         FAILS CLOSED: Refuses to append if the ledger integrity has been compromised.
         """
         with self._append_lock:
-            if self.is_compromised:
+            if not self.is_operational():
+                if not self.is_compromised:
+                    self.is_compromised = True
+                    self.compromise_errors = [
+                        f"Required audit ledger protections are unavailable: {self.protection_status}"
+                    ]
                 raise LedgerCompromisedError(
                     f"Ledger is compromised and failed closed: {'; '.join(self.compromise_errors)}"
+                )
+
+            is_valid, errors = self.verify_integrity()
+            if not is_valid:
+                self.is_compromised = True
+                self.compromise_errors = errors
+                raise LedgerCompromisedError(
+                    f"Ledger is compromised and failed closed: {'; '.join(errors)}"
                 )
 
             # Another AuditLedger instance in this process may have appended
@@ -490,7 +519,12 @@ class AuditLedger:
             self.last_sequence = next_seq
             self.last_hash = record_hash
 
-            self._write_checkpoint(next_seq, record_hash, prev_h, ts)
+            try:
+                self._write_checkpoint(next_seq, record_hash, prev_h, ts)
+            except Exception as exc:
+                self.is_compromised = True
+                self.compromise_errors = [f"Failed to persist audit checkpoint: {exc}"]
+                raise LedgerCompromisedError(self.compromise_errors[0]) from exc
             return record
 
     def verify_integrity(self) -> Tuple[bool, List[str]]:
@@ -525,12 +559,27 @@ class AuditLedger:
                         errors.append(f"Line {line_num}: Malformed JSON in ledger: {exc}")
                         break
 
+                    if not isinstance(record, dict):
+                        errors.append(f"Line {line_num}: Ledger record must be a JSON object")
+                        break
+
                     seq = record.get("sequence")
                     ts = record.get("timestamp")
                     prev_h = record.get("prev_hash")
                     rec_type = record.get("record_type")
                     payload = record.get("payload")
                     stored_hash = record.get("record_hash")
+
+                    if (
+                        type(seq) is not int
+                        or not isinstance(ts, str)
+                        or not isinstance(prev_h, str)
+                        or not isinstance(rec_type, str)
+                        or not isinstance(payload, dict)
+                        or not isinstance(stored_hash, str)
+                    ):
+                        errors.append(f"Line {line_num}: Ledger record contains invalid field types")
+                        break
 
                     if seq != expected_seq:
                         errors.append(f"Line {line_num}: Sequence mismatch (expected {expected_seq}, found {seq})")

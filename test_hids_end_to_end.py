@@ -22,6 +22,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import yara
+
 from eval_pipeline import _write_isolated_config
 from evaluation.synthetic_dataset import (
     build_dataset_manifest,
@@ -38,7 +40,7 @@ import hids as hids_module
 from internal_integrity import InternalIntegrityMonitor
 from isolation_forest_detector import IsolationForestAnomalyDetector
 from lstm_detector import LSTMSequenceAnomalyDetector
-from ml_pipeline import MLDetectionPipeline
+from ml_pipeline import LSTMSequenceFeatureExtractor, MLDetectionPipeline
 from quarantine_manager import QuarantineManager
 from signature_manager import SignatureManager
 from tamper_evident_log import AuditLedger, LedgerCompromisedError
@@ -459,8 +461,179 @@ class TestIsolationForestAndLSTMHardening(IsolatedHIDSTestCase):
         self.assertEqual(res_relaxed["threshold"], 0.99)
         self.assertFalse(res_relaxed["is_anomaly"])
 
+    def test_every_yara_rule_has_five_inert_positive_variants(self):
+        import re
+        rules_path = os.path.join(os.path.dirname(__file__), "signatures_active.yara")
+        with open(rules_path, "r", encoding="utf-8") as fh:
+            yara_text = fh.read()
+        rule_names = re.findall(r"^rule\s+(\w+)\s*\{", yara_text, flags=re.MULTILINE)
+        positives = build_group_a_yara_positives()
+        compiled_rules = yara.compile(filepath=rules_path)
+        self.assertEqual(len(positives), len(rule_names) * 5)
+        self.assertEqual({record["expected_rule"] for record in positives}, set(rule_names))
+        for rule_name in rule_names:
+            variants = [r for r in positives if r["expected_rule"] == rule_name]
+            self.assertEqual(len(variants), 5, f"Rule {rule_name} must have exactly five positive fixtures")
+            for variant in variants:
+                self.assertEqual(variant["label"], "malicious_synthetic_marker")
+                self.assertIn("SYNTHETIC INERT", variant["content"])
+                matches = compiled_rules.match(data=variant["content"].encode("utf-8"))
+                matched_rules = {match.rule for match in matches}
+                self.assertIn(
+                    rule_name,
+                    matched_rules,
+                    f"Fixture {variant['id']} did not match expected YARA rule {rule_name}",
+                )
+
+    def test_malformed_and_nonfinite_isolation_forest_events_fail_closed(self):
+        key = secrets.token_bytes(32)
+        det = IsolationForestAnomalyDetector(model_path=os.path.join(self.tmp_dir, "if_hardened.json"), signing_key=key)
+        if_train, _, _ = build_ml_training_baseline()
+        det.train(if_train)
+
+        for bad_event in (
+            None,
+            "not-an-event",
+            {"process_name": "nan.exe", "size_bytes": float("nan")},
+            {"process_name": "inf.exe", "size_bytes": float("inf")},
+        ):
+            result = det.score_event(bad_event)
+            self.assertFalse(result["is_anomaly"])
+            self.assertIn("status", result)
+
+    def test_synthetic_anomaly_corpus_detects_positives_and_rejects_hard_negatives(self):
+        key = secrets.token_bytes(32)
+        if_det = IsolationForestAnomalyDetector(
+            model_path=os.path.join(self.tmp_dir, "if_corpus.json"), signing_key=key
+        )
+        lstm_det = LSTMSequenceAnomalyDetector(
+            model_path=os.path.join(self.tmp_dir, "lstm_corpus.json"), signing_key=key
+        )
+        if_training, lstm_training, _ = build_ml_training_baseline()
+        if_det.train(if_training)
+        lstm_det.train(lstm_training)
+
+        records = build_group_c_ml_positives() + build_group_d_ml_hard_negatives()
+        self.assertEqual(len(build_group_c_ml_positives()), 5)
+        self.assertEqual(len(build_group_d_ml_hard_negatives()), 6)
+        for record in records:
+            expected_anomaly = record["label"] == "anomalous"
+            with self.subTest(sample=record["id"]):
+                if "event" in record:
+                    result = if_det.score_event(record["event"])
+                    self.assertTrue(math.isfinite(result["score"]))
+                    self.assertEqual(result["is_anomaly"], expected_anomaly)
+                else:
+                    token_ids = [
+                        LSTMSequenceFeatureExtractor.token_to_id(
+                            LSTMSequenceFeatureExtractor.classify_event(event)
+                        )
+                        for event in record["sequence"]
+                    ]
+                    score, _ = lstm_det.score_sequence(token_ids)
+                    self.assertTrue(math.isfinite(score))
+                    self.assertEqual(score >= lstm_det.threshold, expected_anomaly)
+
+    def test_lstm_hardened_weight_threshold_and_drift_bounds(self):
+        key = secrets.token_bytes(32)
+        det = LSTMSequenceAnomalyDetector(model_path=os.path.join(self.tmp_dir, "lstm_hardened.json"), threshold=0.70, signing_key=key)
+        _, sequences, _ = build_ml_training_baseline()
+        det.train(sequences)
+
+        normal = det.score_sequence([1, 2, 6])[0]
+        attack = det.score_sequence([1, 4, 5, 7, 1])[0]
+        self.assertTrue(math.isfinite(normal) and 0.0 <= normal <= 1.0)
+        self.assertTrue(math.isfinite(attack) and 0.0 <= attack <= 1.0)
+
+        for i in range(30):
+            det.recent_scores.append(0.95)
+        drift = det.get_drift_stats()
+        self.assertTrue(drift["drift_detected"])
+        self.assertEqual(drift["status"], "DRIFT_ALERT")
+
+        invalid_session_event = {"source": "process", "action": "process_created", "risk_score": float("nan")}
+        result = det.record_and_score_event("malformed_session", invalid_session_event)
+        self.assertEqual(result["status"], "INVALID_EVENT")
+        self.assertNotIn("malformed_session", det.sessions)
+        valid_event = {"source": "process", "action": "process_created"}
+        self.assertEqual(det.record_and_score_event("", valid_event)["status"], "INVALID_SESSION_KEY")
+        self.assertEqual(det.record_and_score_event("malformed_type", None)["status"], "INVALID_EVENT")
+
+        for invalid_tokens in ([1, det.vocab_size], [1, True], [1, 2] * 9, "not-a-sequence"):
+            with self.assertRaises(ValueError):
+                det.score_sequence(invalid_tokens)
+
+    def test_audit_ledger_rejects_unknown_security_mode_fail_closed(self):
+        ledger = AuditLedger(
+            ledger_path=os.path.join(self.tmp_dir, "invalid_mode.jsonl"),
+            checkpoint_path=os.path.join(self.tmp_dir, "invalid_mode.json"),
+            key_path=os.path.join(self.tmp_dir, "invalid_mode.key"),
+            security_mode="totally_untrusted_mode",
+        )
+        self.assertFalse(ledger.is_operational())
+        self.assertTrue(ledger.is_compromised)
+        self.assertIn("FAILED_CLOSED_INVALID_SECURITY_MODE", ledger.protection_status)
+        with self.assertRaises(LedgerCompromisedError):
+            ledger.append_record("SHOULD_NOT_WRITE", {"test": True})
+
+    def test_windows_enforced_ledger_refuses_external_key_without_protections(self):
+        with patch.dict(os.environ, {"HIDS_CHECKPOINT_KEY": "synthetic-test-key"}):
+            ledger = AuditLedger(
+                ledger_path=os.path.join(self.tmp_dir, "external_key.jsonl"),
+                checkpoint_path=os.path.join(self.tmp_dir, "external_key_checkpoint.json"),
+                key_path=os.path.join(self.tmp_dir, "external_key.key"),
+                security_mode="windows_enforced",
+            )
+        self.assertFalse(ledger.is_operational())
+        with self.assertRaises(LedgerCompromisedError):
+            ledger.append_record("UNPROTECTED_WRITE", {"test": True})
+
 
 class TestAuditLedgerAndFileIntegrity(IsolatedHIDSTestCase):
+    def test_append_rechecks_full_chain_and_rejects_malformed_record_shapes(self):
+        ledger_file = os.path.join(self.tmp_dir, "middle_tamper.jsonl")
+        ledger = AuditLedger(
+            ledger_path=ledger_file,
+            checkpoint_path=os.path.join(self.tmp_dir, "middle_tamper_checkpoint.json"),
+            key_path=os.path.join(self.tmp_dir, "middle_tamper.key"),
+            security_mode="portable_dev",
+        )
+        ledger.append_record("FIRST", {"value": 1})
+        ledger.append_record("SECOND", {"value": 2})
+        with open(ledger_file, "r+", encoding="utf-8") as fh:
+            contents = fh.read().replace('"value": 1', '"value": 9', 1)
+            fh.seek(0)
+            fh.write(contents)
+            fh.truncate()
+        with self.assertRaises(LedgerCompromisedError):
+            ledger.append_record("AFTER_TAMPER", {"value": 3})
+        self.assertTrue(ledger.is_compromised)
+
+        malformed = AuditLedger(
+            ledger_path=os.path.join(self.tmp_dir, "malformed_record.jsonl"),
+            checkpoint_path=os.path.join(self.tmp_dir, "malformed_checkpoint.json"),
+            key_path=os.path.join(self.tmp_dir, "malformed.key"),
+            security_mode="portable_dev",
+        )
+        with open(malformed.ledger_path, "w", encoding="utf-8") as fh:
+            fh.write("[]\n")
+        with self.assertRaises(LedgerCompromisedError):
+            malformed.append_record("AFTER_MALFORMED", {"value": 1})
+
+    def test_checkpoint_write_failure_blocks_followup_writes(self):
+        ledger = AuditLedger(
+            ledger_path=os.path.join(self.tmp_dir, "checkpoint_failure.jsonl"),
+            checkpoint_path=os.path.join(self.tmp_dir, "checkpoint_failure.json"),
+            key_path=os.path.join(self.tmp_dir, "checkpoint_failure.key"),
+            security_mode="portable_dev",
+        )
+        with patch.object(ledger, "_write_checkpoint", side_effect=OSError("synthetic checkpoint failure")):
+            with self.assertRaises(LedgerCompromisedError):
+                ledger.append_record("CHECKPOINT_FAILURE", {"value": 1})
+        self.assertTrue(ledger.is_compromised)
+        with self.assertRaises(LedgerCompromisedError):
+            ledger.append_record("FOLLOWUP", {"value": 2})
+
     def test_concurrent_multi_instance_ledger_writers_remain_chain_valid(self):
         ledger_file = os.path.join(self.tmp_dir, "conc_audit.jsonl")
         cp_file = os.path.join(self.tmp_dir, "conc_cp.json")
@@ -777,7 +950,3 @@ class TestAlertPersistencePollingAndGuardrails(IsolatedHIDSTestCase):
         )
         self.assertEqual(r_quar.status_code, 403)
         self.assertIn("ML anomaly", r_quar.get_json()["error"])
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
